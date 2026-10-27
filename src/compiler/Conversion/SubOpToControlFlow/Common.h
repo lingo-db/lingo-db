@@ -184,4 +184,7 @@ inline TupleType convertTuple(TupleType tupleType, TypeConverter& typeConverter)
    }
    return TupleType::get(tupleType.getContext(), TypeRange(types));
 }
+inline mlir::Value hashKeys(llvm::SmallVector<mlir::Value> keys, OpBuilder& rewriter, Location loc) {
+   return rewriter.create<db::Hash>(loc, keys);
+}
 } // namespace lingodb::compiler::subop_to_cf

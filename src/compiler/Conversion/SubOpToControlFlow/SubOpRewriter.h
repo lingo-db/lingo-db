@@ -40,6 +40,7 @@ class SubOpRewriter {
    auto getI8Type() { return builder.getI8Type(); }
    auto getI1Type() { return builder.getI1Type(); }
    auto getI64Type() { return builder.getI64Type(); }
+   auto getI8PtrType() { return util::RefType::get(getI8Type()); }
    auto getStringAttr(const Twine& bytes) { return builder.getStringAttr(bytes); }
    auto getPtrType() { return barePtrType; }
    mlir::Value storeStepRequirements(mlir::Value exclude = {});
