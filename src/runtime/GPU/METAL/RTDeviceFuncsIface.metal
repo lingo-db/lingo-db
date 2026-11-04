@@ -89,6 +89,33 @@ device int8_t* _mlir_ciface_warpBroadcastPtrMask(int32_t mask, device int8_t* va
 
 typedef void (*MergeFn)(device int8_t*, device int8_t*);
 
+static int largestPow2AtMost(const int value) {
+    if (value <= 0) return 0;
+    return 1 << (31 - clz(value));
+}
+
+// Folds the simdgroups' states, `multiplier` slots apart, into simdgroup 0's: the simdgroups above
+// the largest power of two first, then a tree. One lane per simdgroup merges.
+static void mergeWarpLocal(device int8_t* myWarpLocalState, MergeFn mergeFn, int multiplier, int32_t typeSize, int threadgroupSize, int simdgroupSize, int threadIdx) {
+    const int numSimdgroups = threadgroupSize / simdgroupSize;
+    const int simdlaneIdx = threadIdx % simdgroupSize;
+    const int simdgroupIdx = threadIdx / simdgroupSize;
+    const int pow2 = largestPow2AtMost(numSimdgroups);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (int offset = numSimdgroups - 1; offset >= pow2; offset--) {
+        if (simdlaneIdx == 0 && simdgroupIdx == 0) {
+            mergeFn(myWarpLocalState, &myWarpLocalState[(ptrdiff_t) offset * multiplier * typeSize]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    for (int offset = pow2 / 2; offset > 0; offset /= 2) {
+        if (simdlaneIdx == 0 && simdgroupIdx < offset) {
+            mergeFn(myWarpLocalState, &myWarpLocalState[(ptrdiff_t) offset * multiplier * typeSize]);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+}
+
 void _mlir_ciface_mergeThreadToWarp(device int8_t* myThreadLocalState, MergeFn mergeFn, int32_t typeSize, int simdgroupSize, int threadIdx) {
     const int simdlaneIdx = threadIdx % simdgroupSize;
     simdgroup_barrier(mem_flags::mem_device);
@@ -98,6 +125,62 @@ void _mlir_ciface_mergeThreadToWarp(device int8_t* myThreadLocalState, MergeFn m
         }
         simdgroup_barrier(mem_flags::mem_device);
     }
+}
+void _mlir_ciface_mergeWarpFromThreadLevelToThreadBlock(device int8_t* myWarpLocalState, MergeFn mergeFn, int32_t typeSize, int threadgroupSize, int simdgroupSize, int threadIdx) {
+    mergeWarpLocal(myWarpLocalState, mergeFn, simdgroupSize, typeSize, threadgroupSize, simdgroupSize, threadIdx);
+}
+void _mlir_ciface_mergeWarpToThreadBlock(device int8_t* myWarpLocalState, MergeFn mergeFn, int32_t typeSize, int threadgroupSize, int simdgroupSize, int threadIdx) {
+    mergeWarpLocal(myWarpLocalState, mergeFn, 1, typeSize, threadgroupSize, simdgroupSize, threadIdx);
+}
+void _mlir_ciface_mergeThreadBlockToGlobal(device int8_t* globalState, device int8_t* myThreadBlockLocalState, device int8_t* lock, MergeFn mergeFn, int threadIdx) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if (threadIdx == 0) {
+        metalRT::acquire_lock(reinterpret_cast<device atomic_int*>(lock));
+        mergeFn(globalState, myThreadBlockLocalState);
+        metalRT::release_lock(reinterpret_cast<device atomic_int*>(lock));
+    }
+}
+void _mlir_ciface_mergeThreadToGlobal(device int8_t* globalState, device int8_t* myLocalState, device int8_t* lock, MergeFn mergeFn, int32_t typeSize, int threadgroupSize, int simdgroupSize, int threadIdx) {
+    _mlir_ciface_mergeThreadToWarp(myLocalState, mergeFn, typeSize, simdgroupSize, threadIdx);
+    _mlir_ciface_mergeWarpFromThreadLevelToThreadBlock(myLocalState, mergeFn, typeSize, threadgroupSize, simdgroupSize, threadIdx);
+    _mlir_ciface_mergeThreadBlockToGlobal(globalState, myLocalState, lock, mergeFn, threadIdx);
+}
+void _mlir_ciface_mergeWarpToGlobal(device int8_t* globalState, device int8_t* myLocalState, device int8_t* lock, MergeFn mergeFn, int32_t typeSize, int threadgroupSize, int simdgroupSize, int threadIdx) {
+    _mlir_ciface_mergeWarpToThreadBlock(myLocalState, mergeFn, typeSize, threadgroupSize, simdgroupSize, threadIdx);
+    _mlir_ciface_mergeThreadBlockToGlobal(globalState, myLocalState, lock, mergeFn, threadIdx);
+}
+
+// Lock-free merge of buffer states (the merge kernel calls these for BufferType instead of the tree
+// and the global lock). reserveGlobalBufferOnce: one threadgroup allocates the global chunk-descriptor
+// array, guarded by the FlexibleBuffer's lock word (0 fresh, 1 allocating, 2 ready); the others wait
+// for a winner that is already running. bufferAppendLockFree: one lane per source simdgroup appends
+// its chunk descriptors.
+void _mlir_ciface_reserveGlobalBufferOnce(device int8_t* globalArg, int32_t reserveCount, int32_t threadIdx) {
+    device metalRT::FlexibleBuffer* values = asGrowingBuffer(globalArg)->getValuesPtr();
+    device atomic_int* guard = values->getLock();
+    if (threadIdx == 0) {
+        int expected = 0;
+        if (metalRT::compareExchangeStrong(guard, expected, 1)) {
+            values->reserveChunks(reserveCount);
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            atomic_store_explicit(guard, 2, memory_order_relaxed);
+        } else {
+            while (atomic_load_explicit(guard, memory_order_relaxed) != 2) {}
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+}
+void _mlir_ciface_bufferAppendLockFree(device int8_t* globalArg, device int8_t* localArg, int32_t laneId) {
+    if (laneId == 0) {
+        asGrowingBuffer(globalArg)->getValuesPtr()->appendChunksLockFree(asGrowingBuffer(localArg)->getValuesPtr());
+    }
+}
+
+// The scan records how many kernel-local slots it populated so the merge kernel skips the dead tail.
+// Like cudaRT's atomicMax (64-bit max is the one 64-bit atomic Metal has).
+void _mlir_ciface_atomicMaxU64(device int8_t* ptr, int64_t val) {
+    atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(ptr), static_cast<ulong>(val), memory_order_relaxed);
 }
 
 // --- Table scans ---
@@ -178,6 +261,39 @@ void _mlir_ciface_warpBufferBoundsCheck(int32_t insertIdx) {
     if (insertIdx >= 2 * kSimdWidth) {
         os_log_default.log_fault("warpBufferBoundsCheck: insertIdx=%d out of bounds", insertIdx);
     }
+}
+void _mlir_ciface_PreAggregationHTFragCacheAcquire() { Fragment::cacheAcquire(); }
+int64_t _mlir_ciface_PreAggregationHTFragCacheHashLoad(device int8_t* fragPtr, int64_t pos) {
+    return static_cast<int64_t>(asFragment(fragPtr)->cacheHash(static_cast<int32_t>(pos)));
+}
+void _mlir_ciface_PreAggregationHTFragCacheHashStore(device int8_t* fragPtr, int64_t pos, int64_t hash) {
+    asFragment(fragPtr)->setCacheHash(static_cast<int32_t>(pos), static_cast<uint64_t>(hash));
+}
+
+device int8_t* _mlir_ciface_PreAggregationHTFragScratchSlot(device int8_t* fragPtr, int64_t hash, int32_t simdgroupId) {
+    return reinterpret_cast<device int8_t*>(asFragment(fragPtr)->scratchSlotForHash(static_cast<uint64_t>(hash), simdgroupId));
+}
+
+// --- Growing buffers ---
+
+void _mlir_ciface_GrowingBufferConstruct(device int8_t* bufPtr, int32_t initCapacity, int32_t typeSize, device int8_t* heapPtr) {
+    asGrowingBuffer(bufPtr)->construct(reinterpret_cast<device metalRT::DeviceHeap*>(heapPtr), typeSize, initCapacity);
+}
+device int8_t* _mlir_ciface_GrowingBufferInsertWarp(device int8_t* bufPtr) {
+    return reinterpret_cast<device int8_t*>(asGrowingBuffer(bufPtr)->insertSimdgroupOpportunistic());
+}
+void _mlir_ciface_GrowingBufferMergeIntoLeft(device int8_t* lhsPtr, device int8_t* rhsPtr) {
+    asGrowingBuffer(lhsPtr)->merge(asGrowingBuffer(rhsPtr));
+}
+// The parallel buffer scan steals a chunk per threadgroup, like a table batch.
+int32_t _mlir_ciface_growingBufferNumChunks(device int8_t* bufPtr) {
+    return asGrowingBuffer(bufPtr)->getValuesPtr()->getChunks().size();
+}
+device int8_t* _mlir_ciface_growingBufferChunkPtr(device int8_t* bufPtr, int32_t chunkIdx) {
+    return reinterpret_cast<device int8_t*>(asGrowingBuffer(bufPtr)->getValuesPtr()->getChunks()[chunkIdx].ptr);
+}
+int32_t _mlir_ciface_growingBufferChunkLen(device int8_t* bufPtr, int32_t chunkIdx) {
+    return asGrowingBuffer(bufPtr)->getValuesPtr()->getChunks()[chunkIdx].numElements;
 }
 
 // --- Other ---

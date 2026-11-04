@@ -49,6 +49,8 @@ function(lingodb_gpu_backend_targets)
     set(METAL_RT_SOURCES
             DeviceHeap.metal
             FlexibleBuffer.metal
+            LazyJoinHashtable.metal
+            OpenAddressingMultiMap.metal
             RTDeviceFuncsIface.metal
             Vector.metal
             ArrowFuncs.metal
