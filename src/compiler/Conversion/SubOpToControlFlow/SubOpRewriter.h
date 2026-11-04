@@ -41,6 +41,18 @@ class SubOpRewriter {
       barePtrType = util::RefType::get(getContext(), builder.getI8Type());
    }
 
+   // Sorted-view scan -> result materialization: ScanRefsSortedViewLoweringGPU (writer,
+   // Patterns/SortedView.cpp) -> MaterializeTableLowering (reader, Patterns/ResultTable.cpp).
+   struct SortedViewEmitChannel {
+      // Parallel order-preserving materialize: set right before driving the (deferred)
+      // materialize; the materialize writes into the per-warp builder (warp = threadIdx.x/32)
+      // and clears it again.
+      bool parallelMaterialize = false;
+      // Row-indexed result tables: the sorted position of the row being emitted, set together with
+      // the deferred materialize when it writes the row at that index (see feedsResultTableOneToOne).
+      mlir::Value rowIndex;
+   } sortedViewEmit;
+
    // Kernel-local arrays of this step: CreateKernelLocalOpLoweringGPU (writer,
    // Patterns/KernelLocal.cpp) allocates each array in the step wrapper and frees it at the
    // wrapper's end; every scan that launches the step's kernel (readers) passes the arrays as the

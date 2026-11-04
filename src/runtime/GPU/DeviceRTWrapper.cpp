@@ -31,6 +31,18 @@ void runtime::DeviceMemoryFuncs::freePtrForArray(uint8_t* arrayPtr) {
    return executionContext->getGPUMemManager().freeArray(arrayPtr);
 }
 
+uint32_t runtime::DeviceMemoryFuncs::getMaxResidentBlocks() {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   assert(executionContext);
+   return executionContext->getGPUMemManager().getMaxResidentBlocks();
+}
+
+uint8_t* runtime::DeviceMemoryFuncs::getThreadStream() {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   assert(executionContext);
+   return executionContext->getGPUMemManager().getThreadStream();
+}
+
 void runtime::DeviceMemoryFuncs::syncStream(uint8_t* streamPtr) {
    auto* executionContext = runtime::getCurrentExecutionContext();
    executionContext->getGPUMemManager().syncStream(streamPtr);
@@ -40,4 +52,10 @@ void runtime::DeviceMemoryFuncs::threadSendToGPUSync(uint8_t* hostPtr, uint8_t* 
    auto* executionContext = runtime::getCurrentExecutionContext();
    assert(executionContext);
    executionContext->getGPUMemManager().moveToDevice(hostPtr, devicePtr, numBytes, true);
+}
+
+void runtime::DeviceMemoryFuncs::threadCopyFromGPUSync(uint8_t* hostPtr, uint8_t* devicePtr, size_t numBytes) {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   assert(executionContext);
+   executionContext->getGPUMemManager().moveFromDevice(hostPtr, devicePtr, numBytes);
 }

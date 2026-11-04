@@ -5,6 +5,7 @@ add_mlir_conversion_library(MLIRSubOpToControlFlow
         SubOpRewriter.cpp
         Patterns/ResultTable.cpp
         Patterns/SimpleState.cpp
+        Patterns/StateContextSwitch.cpp
         Patterns/ThreadLocal.cpp
         Patterns/Table.cpp
         Patterns/Buffer.cpp

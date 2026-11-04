@@ -1,3 +1,8 @@
+// The device runtime functions the SubOp lowering calls (DeviceFunctions.h) that are not methods of
+// a runtime struct: locks, warp primitives, the merges of kernel-local states, table scans, warp
+// buffers and the pre-aggregation fragments. The row sort is in Sort.cu, the window functions in
+// WindowFuncs.cu.
+#include "lingodb/runtime/GPU/CUDA/Locking.cuh"
 #include "lingodb/runtime/GPU/CUDA/DeviceHeap.cuh"
 #include "lingodb/runtime/GPU/CUDA/BumpAllocator.h"
 #include "lingodb/runtime/GPU/CUDA/CudaUtils.cuh"
@@ -6,6 +11,41 @@ __device__ int largestPow2AtMost(int value) {
 }
 
 extern "C" {
+
+// --- Locks ---
+
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_acquireLock(int* lock) {
+   acquireLock(lock);
+}
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_relLock(int* lock) {
+   relLock(lock);
+}
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_acquireLockBlock(int* lock) {
+   acquireLockBlock(lock);
+}
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_relLockBlock(int* lock) {
+   relLockBlock(lock);
+}
+
+// The lock of a hash table entry (subop.lock), an i32 in the entry's value storage. Global: the
+// GroupJoin probe aggregates rows of many blocks into one shared entry.
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_initEntryLock(uint8_t* lockPtr) {
+   *reinterpret_cast<int*>(lockPtr) = 0;
+}
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_acquireEntryLock(uint8_t* lockPtr) {
+   acquireLock(reinterpret_cast<int*>(lockPtr));
+}
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_releaseEntryLock(uint8_t* lockPtr) {
+   relLock(reinterpret_cast<int*>(lockPtr));
+}
+// One attempt, no spinning: 1 if the lock was taken (and fenced), 0 if it is held. The lowering
+// retries in a warp-uniform loop, so no lane waits at reconvergence while holding a lock, which
+// deadlocks lock-step wavefronts (CDNA).
+__device__ LINGODB_DEVICE_RT_KEEP int32_t _mlir_ciface_tryAcquireEntryLock(uint8_t* lockPtr) {
+   if (atomicCAS(reinterpret_cast<int*>(lockPtr), 0, 1) != 0) return 0;
+   __threadfence();
+   return 1;
+}
 
 // --- Warp primitives ---
 

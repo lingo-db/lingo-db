@@ -360,10 +360,17 @@ class CreateVarLenLowering : public OpConversionPattern<util::CreateVarLen> {
    public:
    using OpConversionPattern<util::CreateVarLen>::OpConversionPattern;
    LogicalResult matchAndRewrite(util::CreateVarLen op, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
-      auto fn = LLVM::lookupOrCreateFn(op->getParentOfType<ModuleOp>(), "createVarLen32", {mlir::LLVM::LLVMPointerType::get(getContext()), rewriter.getI32Type()}, rewriter.getIntegerType(128)).value(); //todo: check for error
-      auto result = rewriter.create<mlir::LLVM::CallOp>(op->getLoc(), fn, mlir::ValueRange{adaptor.getRef(), adaptor.getLen()}).getResult();
-      rewriter.replaceOp(op, result);
-      return success();
+      if (auto gpuModuleOp = op->getParentOfType<mlir::gpu::GPUModuleOp>()) {
+         auto fn = LLVM::lookupOrCreateFn(gpuModuleOp, "createVarLen32", {mlir::LLVM::LLVMPointerType::get(getContext()), rewriter.getI32Type()}, rewriter.getIntegerType(128)).value(); //todo: check for error
+         auto result = rewriter.create<mlir::LLVM::CallOp>(op->getLoc(), fn, mlir::ValueRange{adaptor.getRef(), adaptor.getLen()}).getResult();
+         rewriter.replaceOp(op, result);
+         return success();
+      } else {
+         auto fn = LLVM::lookupOrCreateFn(op->getParentOfType<ModuleOp>(), "createVarLen32", {mlir::LLVM::LLVMPointerType::get(getContext()), rewriter.getI32Type()}, rewriter.getIntegerType(128)).value(); //todo: check for error
+         auto result = rewriter.create<mlir::LLVM::CallOp>(op->getLoc(), fn, mlir::ValueRange{adaptor.getRef(), adaptor.getLen()}).getResult();
+         rewriter.replaceOp(op, result);
+         return success();
+      }
    }
 };
 class VarLenCmpLowering : public OpConversionPattern<util::VarLenCmp> {

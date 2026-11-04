@@ -12,10 +12,24 @@ struct DeviceMemoryFuncs {
    static void freePtrForArray(uint8_t* arrayPtr);
    // Device-fixed cap on resident blocks; persistent local-state slot arrays are
    // sized for this (x 1 per block, x warps per block, or x 1024 threads, by locality). See DeviceMemoryManager.
+   static uint32_t getMaxResidentBlocks();
    // SM count = the fixed grid size used for parallel scan + merge kernels.
    static void syncStream(uint8_t* streamPtr);
 
+   static uint8_t* getThreadStream();
    static void threadSendToGPUSync(uint8_t* hostPtr, uint8_t* devicePtr, size_t numBytes);
+   static void threadCopyFromGPUSync(uint8_t* hostPtr, uint8_t* devicePtr, size_t numBytes);
+   static void initGpuColumnBuilderOnCPU(uint8_t* builder, int32_t typeSize, VarLen32 typeDescr);
+   static void createGpuResultBuilders(uint8_t* table, int32_t numColumns);
+   static uint8_t* finishGpuResultBuilders(uint8_t* table, int32_t column);
+
+   // A result table built on the device by row index (cudaRT::GpuResultTable). Its columns are
+   // added in order; byteWidth > 0 is a fixed-width column, 0 a string, -1 a bool.
+   static void initGpuResultTableOnCPU(uint8_t* table, int32_t numColumns);
+   static void initGpuResultColumnOnCPU(uint8_t* table, int32_t column, int32_t byteWidth, VarLen32 typeDescr);
+   // Turns the host copy of a filled table into Arrow columns, which gpuResultTableColumn returns.
+   static uint8_t* finishGpuResultTable(uint8_t* table);
+   static uint8_t* gpuResultTableColumn(uint8_t* finishedTable, int32_t column);
    // The counter of a work-stealing kernel launch (the kernel's StealBatch calls take it): a
    // zeroed device word for this launch, or null if the runtime keeps its own counter (cudaRT: a
    // device global reset by its launch paths, so no allocation here).

@@ -76,8 +76,14 @@ class PatternRegistrar {
 // but the catch-alls (they match unconditionally) must come last: DefaultGatherOpLowering and
 // ScatterOpLowering in TupleStream, ReduceOpLowering in ReduceLock. getCPUPatternList()
 // (SubOpToControlFlow.cpp) calls the files in an order that guarantees this.
+// Whether every tuple of `stream` reaches one materialize into a result table, unfiltered: only
+// gathers, maps and renamings in between. A sorted read-out then writes row i at index i.
+bool feedsResultTableOneToOne(mlir::Value stream);
 void populateResultTablePatternsCPU(PatternRegistrar& patterns);
+void populateResultTablePatternsGPU(PatternRegistrar& patterns);
 void populateSimpleStatePatternsCPU(PatternRegistrar& patterns);
+// Patterns/StateContextSwitch.cpp. State moves are host code, so there is no GPU list.
+void populateStateContextSwitchPatternsCPU(PatternRegistrar& patterns);
 void populateThreadLocalPatternsCPU(PatternRegistrar& patterns);
 void populateTablePatternsCPU(PatternRegistrar& patterns);
 void populateTablePatternsGPU(PatternRegistrar& patterns);
@@ -103,6 +109,17 @@ void populateBackendPatternsGPU(PatternRegistrar& patterns);
 
 void implementBufferIteration(bool parallel, mlir::Value bufferIterator, mlir::Type entryType, mlir::Location loc, SubOpRewriter& rewriter, mlir::TypeConverter& typeConverter, mlir::Operation* op, std::function<void(SubOpRewriter& rewriter, mlir::Value)> fn); // Patterns/Buffer.cpp
 void implementAtomicReduce(subop::ReduceOp reduceOp, SubOpRewriter& rewriter, mlir::Value valueRef, ColumnMapping& mapping); // Patterns/Reduce.cpp
+// Whether a state created on the host is moved to the device (a subop.state_context_switch uses
+// it): its create then builds the device runtime's struct instead of the host runtime's.
+inline bool isMovedToDevice(mlir::Operation* createOp) {
+   for (mlir::OpResult result : createOp->getResults()) {
+      for (mlir::OpOperand& use : result.getUses()) {
+         if (mlir::isa<subop::StateContextSwitchOp>(use.getOwner())) return true;
+      }
+   }
+   return false;
+}
+
 inline std::pair<mlir::Value, mlir::Value> getGPUScanStartStep(SubOpRewriter& rewriter, mlir::Location loc, bool batchToGPU = false) {
    mlir::Value blockDimX = rewriter.create<mlir::gpu::BlockDimOp>(loc, mlir::gpu::Dimension::x);
    mlir::Value threadIdxX = rewriter.create<mlir::gpu::ThreadIdOp>(loc, mlir::gpu::Dimension::x);

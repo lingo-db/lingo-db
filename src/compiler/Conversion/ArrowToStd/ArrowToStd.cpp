@@ -197,11 +197,16 @@ class BuilderAppendFixedSizedLowering : public OpConversionPattern<arrow::Append
       }
       auto val = adaptor.getValue();
       // create stack slot (using alloca) for the value, so that we can then provide the pointer to the value to a generic function. (alloca needs to be in the beginning of the function, not nested in some loop)
-      auto funcParent = op->getParentOfType<func::FuncOp>();
+      mlir::Block* entryBlock = nullptr;
+      if (auto funcParent = op->getParentOfType<func::FuncOp>())
+         entryBlock = &funcParent.getBody().front();
+      else if (auto gpuFuncParent = op->getParentOfType<mlir::gpu::GPUFuncOp>())
+         entryBlock = &gpuFuncParent.getBody().front();
+      assert(entryBlock && "AppendFixedSizedOp must be inside a func or gpu.func");
       mlir::Value stackSlot;
       {
          mlir::OpBuilder::InsertionGuard guard(rewriter);
-         rewriter.setInsertionPointToStart(&funcParent.getBody().front());
+         rewriter.setInsertionPointToStart(entryBlock);
          stackSlot = rewriter.create<util::AllocaOp>(loc, util::RefType::get(val.getType()), mlir::Value{});
       }
       // store the value in the allocated stack slot

@@ -33,6 +33,7 @@ PatternList getGPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    PatternList patterns;
    PatternRegistrar registrar(patterns, typeConverter, ctxt);
    populateBackendPatternsGPU(registrar);
+   populateResultTablePatternsGPU(registrar);
    populateTablePatternsGPU(registrar);
    populateTupleStreamPatternsGPU(registrar);
    return patterns;
@@ -132,6 +133,7 @@ PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    PatternRegistrar registrar(patterns, typeConverter, ctxt);
    populateResultTablePatternsCPU(registrar);
    populateSimpleStatePatternsCPU(registrar);
+   populateStateContextSwitchPatternsCPU(registrar);
    populateThreadLocalPatternsCPU(registrar);
    populateTablePatternsCPU(registrar);
    populateBufferPatternsCPU(registrar);

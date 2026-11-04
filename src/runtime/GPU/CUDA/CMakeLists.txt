@@ -20,7 +20,12 @@ set(GPU_COMPAT_INCLUDE "${CMAKE_SOURCE_DIR}/include/lingodb/runtime/GPU/gpu_rt_c
 
 # Exposed to MLIR: device runtime functions compiled to LLVM bitcode.
 set(CUDA_DEVICE_RT
+        Vector.cu
+        FlexibleBuffer.cu
         RTDeviceFuncsIface.cu
+        StringFuncs.cu
+        ArrowFuncs.cu
+        ResultTable.cu
         BumpAllocator.cu
 )
 

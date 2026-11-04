@@ -44,6 +44,11 @@ namespace lingodb::compiler::subop_to_cf {
 // The device runtime the generated code calls into and whose structs it allocates. Anything that
 // must follow that runtime (struct sizes, layout constants) goes through gpuRT::, not cudaRT::.
 namespace gpuRT = cudaRT;
+
+// Sizes of the runtime's state structs, baked into generated allocation, copy and stride code.
+// No column builders: result tables are GpuResultTables (kGpuRowIndexedResultTable).
+constexpr size_t gpuColumnBuilderSize = 0;
+constexpr size_t gpuResultBuildersHeaderSize = 0;
 // gfx90a / CDNA2 wavefronts are 64 lanes wide; the device runtime treats one
 // hardware wavefront as a "warp", so the compiler-side warp partitioning must
 // agree (worker id = globalId/64, warps-per-block = blockDim/64). NVIDIA warps
@@ -56,6 +61,9 @@ static constexpr int kGpuWarpSize = 64;
 #endif
 // Width of the lane masks the warp primitives take and return (cudaRT: 64 bits on both vendors).
 static constexpr int kGpuLaneMaskBits = 64;
+static constexpr bool kGpuRowIndexedResultTable = true;
+constexpr size_t gpuResultTableSize(size_t numColumns) { return gpuRT::GpuResultTable::sizeFor(numColumns); }
+constexpr size_t gpuResultCursorSize = sizeof(gpuRT::GpuResultCursor);
 } // namespace lingodb::compiler::subop_to_cf
 #endif
 

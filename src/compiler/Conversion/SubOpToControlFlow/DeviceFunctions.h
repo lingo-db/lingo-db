@@ -15,6 +15,13 @@ class DeviceFunctions {
    mlir::func::FuncOp StealBatch() { return get("StealBatch", {ptr()}, {i32()}); }
    mlir::func::FuncOp getRoundedBatchLength() { return get("getRoundedBatchLength", {i32()}, {i32()}); }
 
+   // --- result tables ---
+   mlir::func::FuncOp lockGpuResultRow() { return get("lockGpuResultRow", {ptr()}, {}); }
+   mlir::func::FuncOp unlockGpuResultRow() { return get("unlockGpuResultRow", {ptr()}, {}); }
+   // (table, cursors, numColumns): points one cursor per column at a new row, or at row `index`.
+   mlir::func::FuncOp reserveGpuResultRow() { return get("reserveGpuResultRow", {ptr(), ptr(), i32()}, {}); }
+   mlir::func::FuncOp gpuResultRowAt() { return get("gpuResultRowAt", {ptr(), i64(), ptr(), i32()}, {}); }
+
    private:
    SubOpRewriter& rewriter;
    mlir::func::FuncOp get(llvm::StringRef name, llvm::ArrayRef<mlir::Type> args, llvm::ArrayRef<mlir::Type> results) {

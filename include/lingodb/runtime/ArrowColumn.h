@@ -12,7 +12,7 @@ class ArrowColumn {
    ArrowColumn(std::shared_ptr<arrow::ChunkedArray> column) : column(column) {}
    std::shared_ptr<arrow::ChunkedArray> getColumn() const { return column; }
 };
-class ArrowColumnBuilder {
+class __attribute__((annotate("alternative_prefix::cuda(\"cuda_arrow\")"))) ArrowColumnBuilder {
    size_t numValues = 0;
    std::unique_ptr<arrow::ArrayBuilder> builderUnique;
    arrow::ArrayBuilder* builder;

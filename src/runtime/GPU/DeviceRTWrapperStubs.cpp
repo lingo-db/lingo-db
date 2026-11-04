@@ -19,5 +19,33 @@ extern "C" void mgpu_untrack_query_alloc(void*) {} // NOLINT(readability-identif
 
 #if GPU_ENABLED != 1
 
+void runtime::DeviceMemoryFuncs::initGpuColumnBuilderOnCPU(uint8_t* builder, int32_t typeSize, runtime::VarLen32 typeDescr) {
+   assert(false);
+}
+
+void runtime::DeviceMemoryFuncs::createGpuResultBuilders(uint8_t* table, int32_t numColumns) {
+   assert(false);
+}
+
+uint8_t* runtime::DeviceMemoryFuncs::finishGpuResultBuilders(uint8_t* table, int32_t column) {
+   assert(false);
+   return nullptr;
+}
+
+void runtime::DeviceMemoryFuncs::initGpuResultTableOnCPU(uint8_t* table, int32_t numColumns) {
+   assert(false);
+}
+void runtime::DeviceMemoryFuncs::initGpuResultColumnOnCPU(uint8_t* table, int32_t column, int32_t byteWidth, VarLen32 typeDescr) {
+   assert(false);
+}
+uint8_t* runtime::DeviceMemoryFuncs::finishGpuResultTable(uint8_t* table) {
+   assert(false);
+   return nullptr;
+}
+uint8_t* runtime::DeviceMemoryFuncs::gpuResultTableColumn(uint8_t* finishedTable, int32_t column) {
+   assert(false);
+   return nullptr;
+}
+
 uint8_t* runtime::DeviceMemoryFuncs::getWorkStealingCounter() { return nullptr; }
 #endif

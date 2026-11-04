@@ -1,3 +1,6 @@
 #include "MemoryPool.cu"
+#include "Vector.cu"
+#include "FlexibleBuffer.cu"
 #include "Properties.cu"
 #include "BumpAllocator.cu"
+#include "ResultTableFinish.cu"
