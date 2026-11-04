@@ -44,11 +44,34 @@ class SubOpRewriter {
    util::RefType barePtrType;
 
    public:
+   // ---------------------------------------------------------------------------------------
+   // Scheduling of the code currently being emitted. Set by the pattern that opens such a
+   // region for the patterns lowered inside it, and restored when it closes.
+   // ---------------------------------------------------------------------------------------
+   // True while NestedMapLowering inlines a nested per-group pipeline: lanes then run
+   // DIVERGENT per-group loops, so warp-collective machinery must not be emitted (the ops
+   // themselves are detached during that inlining, so a getParentOfType test cannot work).
+   bool inNestedMapBody{false};
    SubOpRewriter(PatternList& patternList, QueryLoweringState& queryState, subop::ExecutionStepOp executionStep, mlir::IRMapping& outerMapping) : patternList(patternList), queryState(queryState), builder(executionStep), executionStepContexts{} {
       valueMapping.push_back(mlir::IRMapping());
       executionStepContexts.push({executionStep, outerMapping});
       barePtrType = util::RefType::get(getContext(), builder.getI8Type());
    }
+   // Lock token for combining into a PreAggrHTFragment entry, KEYED BY THE LOOKUP'S REF
+   // COLUMN. A single mutable field leaked the token to reduces over OTHER states lowered
+   // later in the same step: with several aggregation targets on one stream (e.g. the
+   // simple-state sums next to a count(distinct) map, TPC-DS q16/q94) the sums' reduce
+   // picked up the map lookup's token whose SSA values are only defined further down the
+   // block ("operand does not dominate this use"). The token is an opaque i64 (a directory
+   // position or a scratch lock token) that tryLockPreAggrHTEntry/unlockPreAggrHTEntry resolve.
+   // Pattern-to-pattern channels: within one step, some patterns hand data to the patterns that
+   // lower their consumers. Each channel names its writer and readers; all live for one step.
+   //
+   // Pre-aggregation entry lock: LookupPreAggrHtFragment (writer, Patterns/PreAggregationLookup.cpp)
+   // -> ReduceOpLowering / LockLowering (readers, Patterns/ReduceLock.cpp).
+   struct PreAggrLockChannel {
+      llvm::DenseMap<tuples::Column*, mlir::Value> entryLockPositions;
+   } preAggrLock;
 
    // Scan kernel -> warp buffering: ScanRefsTableLoweringGPU (writer, Patterns/Table.cpp) records
    // the per-warp buffers and the kernel's scan position; BufferingLowering (Patterns/Buffering.cpp)

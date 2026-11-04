@@ -26,6 +26,10 @@ void runtime::DeviceMemoryFuncs::initializeGrowingBufferOnCPU(uint8_t* growingBu
    new (growingBuffer) cudaRT::GrowingBuffer(typeSize, initCapacity);
 }
 
+void runtime::DeviceMemoryFuncs::initializePreAggrFragmentOnCPU(uint8_t* fragment, int32_t typeSize) {
+   new (fragment) cudaRT::PreAggregationHashtableFragment(typeSize);
+}
+
 uint8_t* runtime::DeviceMemoryFuncs::createHashIndexedView(uint8_t* growingBuffer) {
    auto* executionContext = runtime::getCurrentExecutionContext();
    assert(executionContext);
@@ -46,6 +50,9 @@ uint8_t* runtime::DeviceMemoryFuncs::initHtFromFragMetadata(uint8_t* fragment) {
    return reinterpret_cast<uint8_t*>(cudaRT::initHtFromFrag(reinterpret_cast<cudaRT::PreAggregationHashtableFragment*>(fragment), stream));
 }
 
+uint8_t* runtime::DeviceMemoryFuncs::createHTiteratorOnCPU(uint8_t* hashtable, int32_t typeSize) {
+   return getCPUIteratorHt(reinterpret_cast<cudaRT::PreAggregationHashtable*>(hashtable), typeSize);
+}
 // cudaRT result tables are GpuResultTables (kGpuRowIndexedResultTable); these are metalRT's.
 void runtime::DeviceMemoryFuncs::initGpuColumnBuilderOnCPU(uint8_t* builderPtr, int32_t typeSize, runtime::VarLen32 typeDescr) {
    assert(false && "cudaRT has no GpuColumnBuilder");

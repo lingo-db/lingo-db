@@ -39,9 +39,11 @@ PatternList getGPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    populateTablePatternsGPU(registrar);
    populateBufferPatternsGPU(registrar);
    populateOAMultiMapPatternsGPU(registrar);
+   populateHashMapPatternsGPU(registrar);
    populateHashMultiMapPatternsGPU(registrar);
    populateExternalHashIndexPatternsGPU(registrar);
    populateViewsPatternsGPU(registrar);
+   populatePreAggregationPatternsGPU(registrar);
    populateReducePatternsGPU(registrar);
    populateBufferingPatternsGPU(registrar);
    populateTupleStreamPatternsGPU(registrar);

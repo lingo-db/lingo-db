@@ -13,7 +13,9 @@ mlir::Value kernelLocalStateSize(SubOpRewriter& rewriter, mlir::Location loc, ml
       auto loweredRef = mlir::cast<util::RefType>(typeConverter->convertType(wrapped));
       return rewriter.create<util::SizeOfOp>(loc, rewriter.getIndexType(), loweredRef.getElementType());
    }
+   if (mlir::isa<subop::PreAggrHtFragmentType>(wrapped)) return rewriter.create<mlir::arith::ConstantIndexOp>(loc, gpuPreAggrFragmentSize);
    if (mlir::isa<subop::BufferType>(wrapped)) return rewriter.create<mlir::arith::ConstantIndexOp>(loc, gpuGrowingBufferSize);
+   if (mlir::isa<subop::PreAggrHtType>(wrapped)) return rewriter.create<mlir::arith::ConstantIndexOp>(loc, gpuPreAggrHtSize);
    llvm_unreachable("unknown kernel-local state type");
 }
 } // namespace
@@ -128,6 +130,14 @@ KernelLocalSlot resolveKernelLocalSlot(SubOpRewriter& rewriter, mlir::Value arra
             auto ctorFn = deviceFns(rewriter).GrowingBufferConstruct();
             mlir::Value cap = b.create<mlir::arith::ConstantIntOp>(loc, kDefaultBufferCapacity, 32);
             b.create<mlir::func::CallOp>(loc, ctorFn, mlir::ValueRange{statePtr, cap, typeSizeI32});
+         } else { // PreAggrHtFragment
+            // Use the scratch-allocating ctor variant when the thread-private scratch agg path is on.
+            static const bool useScratch = true; // warp-local scratch aggregation now always on
+            // nSlots: the dedup-directory slot count the lowering masks positions with
+            // (gpuPreAggrCacheSlots()), so the device ctor sizes/zeroes the directory consistently.
+            auto ctorFn = (useScratch ? deviceFns(rewriter).PreAggregationHTFragConstructScratch() : deviceFns(rewriter).PreAggregationHTFragConstruct());
+            mlir::Value nSlots = b.create<mlir::arith::ConstantIntOp>(loc, gpuPreAggrCacheSlots(), 32);
+            b.create<mlir::func::CallOp>(loc, ctorFn, mlir::ValueRange{statePtr, typeSizeI32, nSlots});
          }
          b.create<util::StoreOp>(loc, b.create<mlir::arith::ConstantIntOp>(loc, 1, 64), markerRef, mlir::Value());
          b.create<mlir::scf::YieldOp>(loc);
@@ -135,6 +145,12 @@ KernelLocalSlot resolveKernelLocalSlot(SubOpRewriter& rewriter, mlir::Value arra
       if (info.locality != subop::KernelLocalityLvl::thread) {
          rewriter.create<mlir::gpu::BarrierOp>(loc); // all sharers wait until the leader has constructed the slot
       }
+   }
+   if (mode == KLInitMode::Construct && mlir::isa<subop::PreAggrHtFragmentType>(wrapped)) {
+      // PreAggrHtFragment only: its __shared__ dedup cache does not persist across kernels, so
+      // (re)bind it to this kernel cooperatively by all threads (independent of construction).
+      auto rebindFn = deviceFns(rewriter).PreAggregationHTFragRebindCache();
+      rewriter.create<mlir::func::CallOp>(loc, rebindFn, mlir::ValueRange{statePtr});
    }
    return {statePtr, markerSet};
 }
@@ -259,6 +275,14 @@ class MergeIntoOpLoweringGPU : public SubOpConversionPattern<subop::MergeIntoOp>
             rewriter.create<mlir::func::CallOp>(loc, mergeIntoDeviceFunc, mlir::ValueRange{dst, src});
             rewriter.create<mlir::func::ReturnOp>(loc);
          });
+      } else if (auto preAggrHTFrag = mlir::dyn_cast_or_null<subop::PreAggrHtFragmentType>(wrappedReturnType)) {
+         mlir::func::FuncOp mergeIntoDeviceFunc = deviceFns(rewriter).PreAggregationHTFragMergeIntoLeft();
+         rewriter.atStartOf(mergeDeviceFuncBody, [&](SubOpRewriter& rewriter) {
+            mlir::Value dst = mergeDeviceFuncBody->getArgument(0);
+            mlir::Value src = mergeDeviceFuncBody->getArgument(1);
+            rewriter.create<mlir::func::CallOp>(loc, mergeIntoDeviceFunc, mlir::ValueRange{dst, src});
+            rewriter.create<mlir::func::ReturnOp>(loc);
+         });
       } else {
          llvm::dbgs() << "UNKNOWN  TYPE " << wrappedReturnType << "\n";
          assert(0);
@@ -353,6 +377,9 @@ class MergeIntoOpLoweringGPU : public SubOpConversionPattern<subop::MergeIntoOp>
                mlir::Value nullLocal = rewriter.create<util::InvalidRefOp>(loc, rewriter.getI8PtrType());
                mlir::Value refLocal = rewriter.create<mlir::arith::SelectOp>(loc, slot.markerSet, slot.statePtr, nullLocal);
                mlir::Value lockPtr = rewriter.create<util::ArrayElementPtrOp>(loc, rewriter.getI8PtrType(), refGlobal, stateSize);
+               if (mlir::isa<subop::PreAggrHtFragmentType>(wrappedReturnType)) {
+                  lockPtr = rewriter.create<util::InvalidRefOp>(loc, rewriter.getI8PtrType());
+               }
                mlir::Value mergeDeviceFuncPtr = rewriter.create<mlir::func::ConstantOp>(loc, mergeDeviceFunc.getFunctionType(), FlatSymbolRefAttr::get(ctxt, mergeDeviceFunc.getSymName()));
                // The merge runtime strides neighbor slots by this "typeSize"; slots are [marker|state]
                // with stride stateSize + kKernelLocalMarkerBytes, so pass the full slot stride (the
@@ -400,6 +427,131 @@ class MergeIntoOpLoweringGPU : public SubOpConversionPattern<subop::MergeIntoOp>
    }
 };
 
+class MergeOneToOneOpLoweringGPU : public SubOpConversionPattern<subop::MergeOneToOneOp> {
+   public:
+   using SubOpConversionPattern<subop::MergeOneToOneOp>::SubOpConversionPattern;
+
+   LogicalResult matchAndRewrite(subop::MergeOneToOneOp mergeOneToOneOp, OpAdaptor adaptor, SubOpRewriter& rewriter) const override {
+      static uint32_t fnIdCounter{0};
+      auto loc = mergeOneToOneOp->getLoc();
+      auto* ctxt = rewriter.getContext();
+      // A single runtime call is not enough as we have custom device functions eqFn, combineFn and host does not know their addresses.
+      // Hence we need a GPU module with device functions eqFn, combineFn and deviceRT call to merge (merge takes pointers to eqFn and combineFn).
+      mlir::gpu::GPUModuleOp gpuModule = rewriter.getGPUModule();
+      // Step 1. Create eqFn and combineFn as device functions in GPUModuleOp
+      mlir::func::FuncOp eqFn, combineFn, mergeFn;
+      rewriter.atStartOf(gpuModule.getBody(), [&](SubOpRewriter& rewriter) {
+         eqFn = rewriter.create<mlir::func::FuncOp>(loc, "ht_frag_merge_eqFn_" + std::to_string(fnIdCounter), mlir::FunctionType::get(ctxt, TypeRange({rewriter.getI8PtrType(), rewriter.getI8PtrType()}), TypeRange({rewriter.getI1Type()})));
+         combineFn = rewriter.create<mlir::func::FuncOp>(loc, "ht_frag_merge_combineFn_" + std::to_string(fnIdCounter), mlir::FunctionType::get(ctxt, TypeRange({rewriter.getI8PtrType(), rewriter.getI8PtrType()}), {}));
+         fnIdCounter++;
+      });
+      mergeFn = deviceFns(rewriter).mergeFragmentsToHT(eqFn.getFunctionType(), combineFn.getFunctionType());
+      auto hashMapType = mlir::cast<subop::PreAggrHtType>(mergeOneToOneOp.getType());
+      EntryStorageHelper keyStorageHelper(mergeOneToOneOp, hashMapType.getKeyMembers(), false, typeConverter);
+      EntryStorageHelper valStorageHelper(mergeOneToOneOp, hashMapType.getValueMembers(), false, typeConverter);
+      {
+         auto* funcBody = new Block;
+         Value left = funcBody->addArgument(rewriter.getI8PtrType(), loc);
+         Value right = funcBody->addArgument(rewriter.getI8PtrType(), loc);
+         combineFn.getBody().push_back(funcBody);
+         rewriter.atStartOf(funcBody, [&](SubOpRewriter& rewriter) {
+            if (!mergeOneToOneOp.getCombineFn().empty()) {
+               auto kvType = getHtKVType(hashMapType, *typeConverter);
+               auto kvPtrType = util::RefType::get(context, kvType);
+               left = rewriter.create<util::GenericMemrefCastOp>(loc, kvPtrType, left);
+               right = rewriter.create<util::GenericMemrefCastOp>(loc, kvPtrType, right);
+
+               left = rewriter.create<util::TupleElementPtrOp>(loc, util::RefType::get(context, kvType.getType(1)), left, 1);
+               right = rewriter.create<util::TupleElementPtrOp>(loc, util::RefType::get(context, kvType.getType(1)), right, 1);
+               Value dest = left;
+               auto leftValues = valStorageHelper.getValueMap(left, rewriter, loc);
+               auto rightValues = valStorageHelper.getValueMap(right, rewriter, loc);
+               Block* combineBlock = &mergeOneToOneOp.getCombineFn().front();
+               // Window operator: the value members are per-group GrowingBuffers and the combine
+               // region is a nested per-tuple pipeline (scan right buffer, materialize into left)
+               // that cannot be inlined into a plain device function. Equal-key groups from two
+               // block fragments are combined by the pointer-stealing device buffer merge instead
+               // (mergeFragmentsToHT combines under its bucket lock).
+               if (!combineBlock->getOps<subop::NestedExecutionGroupOp>().empty()) {
+                  auto bufMergeFn = deviceFns(rewriter).GrowingBufferMergeBuffers();
+                  llvm::SmallVector<mlir::Value> leftVec(leftValues.begin(), leftValues.end());
+                  llvm::SmallVector<mlir::Value> rightVec(rightValues.begin(), rightValues.end());
+                  for (auto [i, m] : llvm::enumerate(hashMapType.getValueMembers().getMembers())) {
+                     assert(mlir::isa<subop::BufferType>(m.internal->type) && "nested combine group implies buffer-valued members");
+                     rewriter.create<mlir::func::CallOp>(loc, bufMergeFn, mlir::ValueRange{leftVec[i], rightVec[i]});
+                  }
+               } else {
+                  std::vector<mlir::Value> args;
+                  args.insert(args.end(), leftValues.begin(), leftValues.end());
+                  args.insert(args.end(), rightValues.begin(), rightValues.end());
+                  for (size_t i = 0; i < args.size(); i++) {
+                     auto expectedType = mergeOneToOneOp.getCombineFn().front().getArgument(i).getType();
+                     if (args[i].getType() != expectedType) {
+                        args[i] = rewriter.create<mlir::UnrealizedConversionCastOp>(loc, expectedType, args[i]).getResult(0);
+                     }
+                  }
+                  rewriter.inlineBlock<tuples::ReturnOpAdaptor>(combineBlock, args, [&](tuples::ReturnOpAdaptor adaptor) {
+                     valStorageHelper.storeOrderedValues(dest, adaptor.getResults(), rewriter, loc);
+                  });
+               }
+            }
+            rewriter.create<mlir::func::ReturnOp>(loc);
+         });
+      }
+      {
+         auto* funcBody = new Block;
+         Value left = funcBody->addArgument(rewriter.getI8PtrType(), loc);
+         Value right = funcBody->addArgument(rewriter.getI8PtrType(), loc);
+         eqFn.getBody().push_back(funcBody);
+         rewriter.atStartOf(funcBody, [&](SubOpRewriter& rewriter) {
+            auto leftKeys = keyStorageHelper.getValueMap(left, rewriter, loc);
+            auto rightKeys = keyStorageHelper.getValueMap(right, rewriter, loc);
+            std::vector<mlir::Value> args;
+            args.insert(args.end(), leftKeys.begin(), leftKeys.end());
+            args.insert(args.end(), rightKeys.begin(), rightKeys.end());
+            auto res = inlineBlock(&mergeOneToOneOp.getEqFn().front(), rewriter, args)[0];
+            rewriter.create<mlir::func::ReturnOp>(loc, res);
+         });
+      }
+
+      // Step 2: Construct kernel body - add arguments and call the runtime merge (don't really care about ptr types here, the runtime reinterprets as it seems fit)
+      mlir::Block* kernelBody = rewriter.getGPUKernelBody();
+      Value preAggrHt = kernelBody->addArgument(rewriter.getLLVMPtrType(), loc);
+      Value preAggrHtFrag = kernelBody->addArgument(rewriter.getLLVMPtrType(), loc);
+      rewriter.atStartOf(kernelBody, [&](SubOpRewriter& rewriter) {
+         Value combineFnPtr = rewriter.create<mlir::func::ConstantOp>(loc, combineFn.getFunctionType(), SymbolRefAttr::get(rewriter.getStringAttr(combineFn.getSymName())));
+         Value eqFnPtr = rewriter.create<mlir::func::ConstantOp>(loc, eqFn.getFunctionType(), SymbolRefAttr::get(rewriter.getStringAttr(eqFn.getSymName())));
+         rewriter.create<mlir::func::CallOp>(loc, mergeFn, mlir::ValueRange{preAggrHt, preAggrHtFrag, eqFnPtr, combineFnPtr});
+      });
+      mlir::gpu::GPUFuncOp kernel = rewriter.finalizeGPUKernel();
+
+      // Step 3: Construct an inlined kernel call - construct/retrieve kernel parameters on the host side.
+      // Direct merge (A2): grid = numPartitions * STRIPES (block owns partition p = blockIdx %
+      // numPartitions). STRIPES MUST be 1: the merge kernel synchronizes the per-partition HT with
+      // block scope (__threadfence_block), which is only valid if exactly one block touches each
+      // partition. Using STRIPES>1 races (cross-block contention on a block-scoped lock).
+      constexpr int64_t kFragMergeStripes = 1;
+      mlir::Value launchGridDimX = rewriter.create<arith::ConstantIndexOp>(loc, gpuRT::PreAggregationHashtableFragment::numOutputPartitions * kFragMergeStripes);
+      // The merge kernel inlines the query's eq/combine, so its register count is query-dependent;
+      // the target says which block suits it (kGpuFragMergeBlockSize).
+      mlir::Value launchBlockDimX = rewriter.create<arith::ConstantIndexOp>(loc, kGpuFragMergeBlockSize);
+      mlir::gpu::AsyncTokenType tokenType = mlir::gpu::AsyncTokenType::get(ctxt);
+      mlir::Value stream = rt::DeviceMemoryFuncs::getThreadStream(rewriter, loc)({})[0];
+      mlir::Value launchStream = rewriter.create<mlir::UnrealizedConversionCastOp>(loc, tokenType, stream).getResult(0);
+      mlir::Value forUnusedLaunchDims = rewriter.create<arith::ConstantOp>(loc, rewriter.getIntegerAttr(rewriter.getIndexType(), 1));
+      mlir::Value loweredTypeToSatisfyRTArg = rewriter.create<mlir::UnrealizedConversionCastOp>(loc, rewriter.getI8PtrType(), mergeOneToOneOp.getSourceState()).getResult(0);
+      mlir::Value htPtrDevice = rt::DeviceMemoryFuncs::initHtFromFragMetadata(rewriter, loc)({loweredTypeToSatisfyRTArg})[0];
+      mlir::Value hashTableLLVMPtr = rewriter.create<mlir::UnrealizedConversionCastOp>(loc, rewriter.getLLVMPtrType(), htPtrDevice).getResult(0);
+      mlir::Value fragmentLLVMPtr = rewriter.create<mlir::UnrealizedConversionCastOp>(loc, rewriter.getLLVMPtrType(), mergeOneToOneOp.getSourceState()).getResult(0);
+      std::vector<mlir::Value> kernelLaunchArgumentsInOrder{hashTableLLVMPtr, fragmentLLVMPtr};
+      const auto blk = mlir::gpu::KernelDim3{.x = launchBlockDimX, .y = forUnusedLaunchDims, .z = forUnusedLaunchDims};
+      const auto grd = mlir::gpu::KernelDim3{.x = launchGridDimX, .y = forUnusedLaunchDims, .z = forUnusedLaunchDims};
+      rewriter.launchGPUKernelAndWait(loc, kernel, ("FRAGTOHT_" + kernel.getName()).str(), grd, blk, 0, kernelLaunchArgumentsInOrder, launchStream);
+      rewriter.replaceOp(mergeOneToOneOp, htPtrDevice);
+      return mlir::success();
+   }
+};
+
 // Lowers the (CPU) create_kernel_local step: allocate the persistent slot array
 //   N * (kKernelLocalMarkerBytes + stateSize) bytes, zeroed (markers start uninitialized),
 // and emit a device init fn (for lazy per-slot init in the consuming kernel). The handle
@@ -431,6 +583,8 @@ class CreateKernelLocalOpLoweringCPU : public SubOpConversionPattern<subop::Crea
       if (auto bufferType = mlir::dyn_cast<subop::BufferType>(wrappedType)) {
          EntryStorageHelper storageHelper(createKernelLocalOp, bufferType.getMembers(), false, typeConverter);
          constructElementType = storageHelper.getStorageType();
+      } else if (auto fragType = mlir::dyn_cast<subop::PreAggrHtFragmentType>(wrappedType)) {
+         constructElementType = getHtEntryType(fragType, *typeConverter);
       }
 
       KernelLocalLoweringInfo info{locality, wrappedType, constructElementType, heapMaxElements};
@@ -539,6 +693,17 @@ class CreateKernelLocalOpLoweringGPU : public SubOpConversionPattern<subop::Crea
                Value typeSizeAsI32 = rewriter.create<mlir::arith::IndexCastUIOp>(loc, rewriter.getI32Type(), typeSize);
                Value initialCapacityAsI32 = rewriter.create<mlir::arith::IndexCastUIOp>(loc, rewriter.getI32Type(), initialCapacity);
                rewriter.create<mlir::func::CallOp>(loc, initByPtrDeviceFunc, mlir::ValueRange{initStateFuncBodyArg, initialCapacityAsI32, typeSizeAsI32});
+            } else if (auto htFragmentType = mlir::dyn_cast<subop::PreAggrHtFragmentType>(wrappedReturnType)) {
+               mlir::Block* initBlock = &createKernelLocalOp.getInitFn().front();
+               // 3-arg: (state, typeSize, nSlots) -- matches the runtime ctor (the global dedup
+               // directory is sized by nSlots = gpuPreAggrCacheSlots()).
+               mlir::func::FuncOp initByPtrDeviceFunc = deviceFns(rewriter).PreAggregationHTFragConstruct();
+               auto createOp = mlir::cast<subop::GenericCreateOp>(initBlock->getOperations().front());
+               auto fragType = mlir::cast<subop::PreAggrHtFragmentType>(createOp.getType());
+               auto typeSize = rewriter.create<util::SizeOfOp>(loc, rewriter.getIndexType(), getHtEntryType(fragType, *typeConverter));
+               mlir::Value typeSizeAsI32 = rewriter.create<mlir::arith::IndexCastUIOp>(loc, rewriter.getI32Type(), typeSize);
+               mlir::Value nSlotsAsI32 = rewriter.create<mlir::arith::ConstantIntOp>(loc, gpuPreAggrCacheSlots(), 32);
+               rewriter.create<mlir::func::CallOp>(loc, initByPtrDeviceFunc, mlir::ValueRange{initStateFuncBodyArg, typeSizeAsI32, nSlotsAsI32});
             } else {
                llvm::dbgs() << "Unknown type " << wrappedReturnType << "\n";
                assert(0 && "Can't handle this type");
@@ -651,6 +816,7 @@ void populateKernelLocalPatternsGPU(PatternRegistrar& patterns) {
    patterns.add<CreateThreadLocalLowering>();
    patterns.add<CreateKernelLocalOpLoweringGPU>();
    patterns.add<MergeIntoOpLoweringGPU>();
+   patterns.add<MergeOneToOneOpLoweringGPU>();
 }
 
 } // namespace lingodb::compiler::subop_to_cf

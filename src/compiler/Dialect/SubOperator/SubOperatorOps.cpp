@@ -1220,6 +1220,19 @@ llvm::SmallVector<subop::Member> subop::CreateArrayOp::getWrittenMembers() {
    return getRes().getType().getMembers().getMembers();
 }
 
+// The source is either a PreAggrHtFragment or a KernelLocal array wrapping one (GPU direct merge).
+namespace {
+subop::StateMembersAttr mergeOneToOneSourceMembers(mlir::Type t) {
+   if (auto kl = mlir::dyn_cast<subop::KernelLocalType>(t)) t = kl.getWrapped();
+   return mlir::cast<subop::PreAggrHtFragmentType>(t).getMembers();
+}
+} // namespace
+llvm::SmallVector<subop::Member> subop::MergeOneToOneOp::getReadMembers() {
+   return mergeOneToOneSourceMembers(getSourceState().getType()).getMembers();
+}
+llvm::SmallVector<subop::Member> subop::MergeOneToOneOp::getWrittenMembers() {
+   return mergeOneToOneSourceMembers(getSourceState().getType()).getMembers();
+}
 llvm::SmallVector<subop::Member> subop::MergeIntoOp::getReadMembers() {
    return getKernelLocal().getType().getWrapped().getMembers().getMembers();
 }

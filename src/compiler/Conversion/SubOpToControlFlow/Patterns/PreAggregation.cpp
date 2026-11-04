@@ -1,6 +1,7 @@
 // Pre-aggregation hash tables (fragment + merged table): create, merge, scan, lookup in the
 // merged table. The lookup-or-insert into a fragment is in PreAggregationLookup.cpp, the reduce
 // that combines into the entries in ReduceLock.cpp.
+#include "../DeviceFunctions.h"
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -12,11 +13,22 @@ class CreateOpenHtFragmentLowering : public SubOpConversionPattern<subop::Generi
    using SubOpConversionPattern<subop::GenericCreateOp>::SubOpConversionPattern;
    LogicalResult matchAndRewrite(subop::GenericCreateOp createOp, OpAdaptor adaptor, SubOpRewriter& rewriter) const override {
       if (!mlir::isa<subop::PreAggrHtFragmentType>(createOp.getType())) return failure();
+      const bool usedForGPU = isMovedToDevice(createOp);
       auto t = mlir::cast<subop::PreAggrHtFragmentType>(createOp.getType());
-
       auto typeSize = rewriter.create<util::SizeOfOp>(createOp->getLoc(), rewriter.getIndexType(), getHtEntryType(t, *typeConverter));
+      mlir::Value ptr;
+      // A GPU withLock fragment is valid (GroupJoin probe target): the per-entry lock word is part
+      // of the value storage (already included in typeSize via getHtEntryType), managed entirely by
+      // the generated code (init/acquire/release) -- the runtime fragment class needs no withLock flag.
       auto withLocks = rewriter.create<mlir::arith::ConstantIntOp>(createOp->getLoc(), t.getWithLock(), rewriter.getI1Type());
-      auto ptr = rt::PreAggregationHashtableFragment::create(rewriter, createOp->getLoc())({typeSize, withLocks})[0];
+      if (usedForGPU) {
+         // If we are on CPU -> properly construct the class by setting *plain class members*, no heap allocations within class.
+         mlir::Value classSize = rewriter.create<mlir::arith::ConstantIndexOp>(createOp->getLoc(), gpuPreAggrFragmentSize);
+         ptr = rewriter.create<util::AllocOp>(createOp->getLoc(), rewriter.getI8PtrType(), classSize);
+         rt::DeviceMemoryFuncs::initializePreAggrFragmentOnCPU(rewriter, createOp->getLoc())({ptr, typeSize});
+      } else {
+         ptr = rt::PreAggregationHashtableFragment::create(rewriter, createOp->getLoc())({typeSize, withLocks})[0];
+      }
       rewriter.replaceOpWithNewOp<util::GenericMemrefCastOp>(createOp, typeConverter->convertType(t), ptr);
       return mlir::success();
    }
@@ -111,7 +123,14 @@ class ScanPreAggrHtLowering : public SubOpConversionPattern<subop::ScanRefsOp> {
       auto hashMapType = mlir::cast<subop::PreAggrHtType>(scanRefsOp.getState().getType());
       ColumnMapping mapping;
       auto loc = scanRefsOp->getLoc();
-      auto it = rt::PreAggregationHashtable::createIterator(rewriter, loc)({adaptor.getState()})[0];
+      Value it;
+      if (mlir::isa_and_nonnull<subop::StateContextSwitchOp>(scanRefsOp.getState().getDefiningOp())) {
+         Value size = rewriter.create<util::SizeOfOp>(loc, rewriter.getIndexType(), getHtEntryType(hashMapType, *typeConverter));
+         size = rewriter.create<mlir::arith::IndexCastUIOp>(loc, rewriter.getI32Type(), size);
+         it = rt::DeviceMemoryFuncs::createHTiteratorOnCPU(rewriter, loc)({adaptor.getState(), size})[0];
+      } else {
+         it = rt::PreAggregationHashtable::createIterator(rewriter, loc)({adaptor.getState()})[0];
+      }
       auto kvPtrType = util::RefType::get(getContext(), getHtKVType(hashMapType, *typeConverter));
       implementBufferIteration(scanRefsOp->hasAttr("parallel"), it, util::RefType::get(getContext(), getHtEntryType(hashMapType, *typeConverter)), loc, rewriter, *typeConverter, scanRefsOp.getOperation(), [&](SubOpRewriter& rewriter, mlir::Value ptr) {
          ptr = rewriter.create<util::LoadOp>(loc, ptr, mlir::Value());
@@ -199,14 +218,14 @@ class PureLookupPreAggregationHtLowering : public SubOpTupleStreamConsumerConver
       auto keyPtrType = keyStorageHelper.getRefType();
       Type bucketPtrType = util::RefType::get(context, entryType);
 
-      mlir::Value partition = rewriter.create<mlir::arith::AndIOp>(loc, hashed, rewriter.create<mlir::arith::ConstantIndexOp>(loc, 64 - 1));
+      mlir::Value partition = rewriter.create<mlir::arith::AndIOp>(loc, hashed, rewriter.create<mlir::arith::ConstantIndexOp>(loc, (rewriter.inGPUStep() ? gpuRT::PreAggregationHashtableFragment::outputPartitionMask : 64 - 1)));
       Type partitionHtType = mlir::TupleType::get(rewriter.getContext(), {util::RefType::get(context, bucketPtrType), rewriter.getIndexType()});
       Value preaggregationHt = rewriter.create<util::GenericMemrefCastOp>(loc, util::RefType::get(context, partitionHtType), adaptor.getState());
       Value partitionHt = rewriter.create<util::LoadOp>(loc, preaggregationHt, partition);
       auto unpacked = rewriter.create<util::UnPackOp>(loc, partitionHt).getResults();
       Value ht = unpacked[0];
       Value htMask = unpacked[1];
-      Value position = rewriter.create<arith::AndIOp>(loc, htMask, rewriter.create<arith::ShRUIOp>(loc, hashed, rewriter.create<mlir::arith::ConstantIndexOp>(loc, 6)));
+      Value position = rewriter.create<arith::AndIOp>(loc, htMask, rewriter.create<arith::ShRUIOp>(loc, hashed, rewriter.create<mlir::arith::ConstantIndexOp>(loc, (rewriter.inGPUStep() ? gpuRT::PreAggregationHashtableFragment::outputShift : 6))));
       Value ptr = rewriter.create<util::LoadOp>(loc, bucketPtrType, ht, position);
       Value tagMatches = rewriter.create<util::PtrTagMatches>(loc, rewriter.getI1Type(), ptr, hashed);
       ptr = rewriter.create<util::UnTagPtr>(loc, ptr.getType(), ptr);
@@ -339,6 +358,74 @@ class UnwrapOptionalPreAggregationHtRefLowering : public SubOpTupleStreamConsume
    }
 };
 
+class ScanPreAggrHtLoweringGPU : public SubOpConversionPattern<subop::ScanRefsOp> {
+   public:
+   using SubOpConversionPattern<subop::ScanRefsOp>::SubOpConversionPattern;
+
+   LogicalResult matchAndRewrite(subop::ScanRefsOp scanRefsOp, OpAdaptor adaptor, SubOpRewriter& rewriter) const override {
+      if (!mlir::isa<subop::PreAggrHtType>(scanRefsOp.getState().getType())) return failure();
+      auto hashMapType = mlir::cast<subop::PreAggrHtType>(scanRefsOp.getState().getType());
+      auto loc = scanRefsOp->getLoc();
+      auto* ctxt = scanRefsOp->getContext();
+      rewriter.inGPUKernelBody([&](SubOpRewriter& rewriter) {
+         rewriter.loadGPUStepContext(loc, typeConverter);
+
+         mlir::Value htDevicePtr = rewriter.getMapped(scanRefsOp.getState());
+         auto entryRefType = util::RefType::get(ctxt, getHtEntryType(hashMapType, *typeConverter));
+         auto kvPtrType = util::RefType::get(ctxt, getHtKVType(hashMapType, *typeConverter));
+
+         // Iterate the merged PreAggregationHashtable's flat `buffer`
+         // (populated incrementally during the merge kernel), one entry per
+         // lane. Walking the partitioned hashtable instead would be O(Σ
+         // hashMask_i + 1), which scales with the pre-merge entry count
+         // (i.e. with input size) rather than the unique-group count.
+         //
+         // Two device helpers expose the buffer:
+         //   getMergedHTBufferLen(ht)      -> i32   total live entries
+         //   getMergedHTBufferEntry(ht, i) -> i8*   i-th Entry pointer
+         //
+         // The launch below decides how many threads stride over the buffer.
+         mlir::func::FuncOp getBufferLenFunc = deviceFns(rewriter).getMergedHTBufferLen();
+         mlir::func::FuncOp getBufferEntryFunc = deviceFns(rewriter).getMergedHTBufferEntry();
+
+         mlir::Value htAsI8 = rewriter.create<util::GenericMemrefCastOp>(loc, rewriter.getI8PtrType(), htDevicePtr);
+         mlir::Value lenI32 = rewriter.create<mlir::func::CallOp>(loc, getBufferLenFunc, mlir::ValueRange{htAsI8}).getResult(0);
+         mlir::Value lenIdx = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), lenI32);
+         // Grid-stride over the flat buffer; with a single block it is that block's threads
+         // striding by blockDim, so it is correct for any launch shape.
+         auto [globalId, gridStride] = getGPUGridStride(rewriter, loc);
+         auto forOp = rewriter.create<scf::ForOp>(loc, globalId, lenIdx, gridStride);
+         rewriter.atStartOf(forOp.getBody(), [&](SubOpRewriter& rewriter) {
+            mlir::Value idxI32 = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), forOp.getInductionVar());
+            mlir::Value entryI8 = rewriter.create<mlir::func::CallOp>(loc, getBufferEntryFunc, mlir::ValueRange{htAsI8, idxI32}).getResult(0);
+            mlir::Value entryPtr = rewriter.create<util::GenericMemrefCastOp>(loc, entryRefType, entryI8);
+            mlir::Value kvPtr = rewriter.create<util::TupleElementPtrOp>(loc, kvPtrType, entryPtr, 2);
+            ColumnMapping mapping;
+            mapping.define(scanRefsOp.getRef(), kvPtr);
+            rewriter.replaceTupleStream(scanRefsOp, mapping);
+         });
+      });
+      rewriter.finalizeAndLaunchGPUKernel(loc);
+      mlir::Value context = rewriter.storeGPUStepContext(loc);
+      mlir::Value stream = rt::DeviceMemoryFuncs::getThreadStream(rewriter, loc)({})[0];
+      // The whole device: a result table written here takes rows from every warp (per-warp builders,
+      // or a row-indexed table that reserves each row for all columns at once).
+      mlir::Value gridDim = rewriter.create<arith::ConstantIntOp>(loc, -1, 32);
+      mlir::Value blockDim = rewriter.create<arith::ConstantIntOp>(loc, -1, 32);
+      rewriter.callGPUStepWrapper(loc, context, gridDim, blockDim, stream);
+      return success();
+      /*
+         auto kvPtrType = util::RefType::get(getContext(), getHtKVType(hashMapType, *typeConverter));
+         implementBufferIteration(scanRefsOp->hasAttr("parallel"), it, util::RefType::get(getContext(), getHtEntryType(hashMapType, *typeConverter)), loc, rewriter, *typeConverter, scanRefsOp.getOperation(), [&](SubOpRewriter& rewriter, mlir::Value ptr) {
+            ptr = rewriter.create<util::LoadOp>(loc, ptr, mlir::Value());
+            auto kvPtr = rewriter.create<util::TupleElementPtrOp>(loc, kvPtrType, ptr, 2);
+            mapping.define(scanRefsOp.getRef(), kvPtr);
+            rewriter.replaceTupleStream(scanRefsOp, mapping);
+         });
+         */
+   }
+};
+
 void populatePreAggregationPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<CreateOpenHtFragmentLowering>();
    addPreAggrFragmentLookupPatternCPU(patterns);
@@ -349,4 +436,15 @@ void populatePreAggregationPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<UnwrapOptionalPreAggregationHtRefLowering>();
    patterns.add<ScanPreAggregationHtListLowering>();
 }
+void populatePreAggregationPatternsGPU(PatternRegistrar& patterns) {
+   patterns.add<CreateOpenHtFragmentLowering>();
+   addPreAggrFragmentLookupPatternGPU(patterns);
+   patterns.add<MergePreAggrHashMap>();
+   patterns.add<ScanPreAggrHtLoweringGPU>();
+   patterns.add<PreAggrHtRefGatherOpLowering>();
+   patterns.add<PureLookupPreAggregationHtLowering>();
+   patterns.add<UnwrapOptionalPreAggregationHtRefLowering>();
+   patterns.add<ScanPreAggregationHtListLowering>();
+}
+
 } // namespace lingodb::compiler::subop_to_cf

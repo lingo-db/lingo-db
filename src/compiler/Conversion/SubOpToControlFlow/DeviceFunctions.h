@@ -11,10 +11,20 @@ namespace lingodb::compiler::subop_to_cf {
 class DeviceFunctions {
    public:
    explicit DeviceFunctions(SubOpRewriter& rewriter) : rewriter(rewriter) {}
+
+   // --- warp and block primitives ---
+   mlir::func::FuncOp threadfenceBlock() { return get("threadfenceBlock", {}, {}); }
    mlir::func::FuncOp syncWarp() { return get("syncWarp", {}, {}); }
    mlir::func::FuncOp anySyncAll() { return get("anySyncAll", {i1()}, {i1()}); }
    mlir::func::FuncOp StealBatch() { return get("StealBatch", {ptr()}, {i32()}); }
    mlir::func::FuncOp getRoundedBatchLength() { return get("getRoundedBatchLength", {i32()}, {i32()}); }
+   mlir::func::FuncOp warpIsLeaderMask() { return get("warpIsLeaderMask", {laneMask()}, {i32()}); }
+   mlir::func::FuncOp warpAggGroupMask() { return get("warpAggGroupMask", {i64()}, {laneMask()}); }
+   mlir::func::FuncOp warpAggGroupMaskPtr() { return get("warpAggGroupMaskPtr", {ptr()}, {laneMask()}); }
+   mlir::func::FuncOp warpBroadcastMask() { return get("warpBroadcastMask", {laneMask(), i32()}, {i32()}); }
+   mlir::func::FuncOp warpBroadcastPtrMask() { return get("warpBroadcastPtrMask", {laneMask(), ptr()}, {ptr()}); }
+   mlir::func::FuncOp warpGroupActive() { return get("warpGroupActive", {laneMask(), i32()}, {i32()}); }
+   mlir::func::FuncOp warpAnyPending() { return get("warpAnyPending", {i32()}, {i32()}); }
 
    // --- warp buffers (subop.buffering) and shared memory of the scan kernel ---
    mlir::func::FuncOp getSmemPtr() { return get("getSmemPtr", {}, {ptr()}); }
@@ -29,10 +39,45 @@ class DeviceFunctions {
    mlir::func::FuncOp warpMaterializedCount() { return get("warpMaterializedCount", {i1()}, {i32()}); }
    mlir::func::FuncOp warpBufferReserveSlot() { return get("warpBufferReserveSlot", {i32()}, {i32()}); }
    mlir::func::FuncOp warpBufferBoundsCheck() { return get("warpBufferBoundsCheck", {i32()}, {}); }
+
+   // --- locks and atomics ---
+   mlir::func::FuncOp initEntryLock() { return get("initEntryLock", {ptr()}, {}); }
    mlir::func::FuncOp atomicMaxU64() { return get("atomicMaxU64", {ptr(), i64()}, {}); }
+   // Pre-aggregation entry locks, addressed by an opaque i64 token: a dedup-directory position
+   // (shared path) or what PreAggregationHTFragScratchLock returned (scratch tier). The runtime
+   // resolves the token against its own lock arrays.
+   mlir::func::FuncOp tryLockPreAggrHTEntry() { return get("tryLockPreAggrHTEntry", {i64()}, {i32()}); }
+   mlir::func::FuncOp unlockPreAggrHTEntry() { return get("unlockPreAggrHTEntry", {i64()}, {}); }
+
+   // --- pre-aggregation fragment and hashtable ---
+   mlir::func::FuncOp PreAggregationHTFragConstruct() { return get("PreAggregationHTFragConstruct", {ptr(), i32(), i32()}, {}); }
+   mlir::func::FuncOp PreAggregationHTFragConstructScratch() { return get("PreAggregationHTFragConstructScratch", {ptr(), i32(), i32()}, {}); }
+   mlir::func::FuncOp PreAggregationHTFragRebindCache() { return get("PreAggregationHTFragRebindCache", {ptr()}, {}); }
+   mlir::func::FuncOp PreAggregationHTFragInsertSingle() { return get("PreAggregationHTFragInsertSingle", {ptr(), i64()}, {ptr()}); }
+   mlir::func::FuncOp PreAggregationHTFragInsertWarp() { return get("PreAggregationHTFragInsertWarp", {ptr(), i64()}, {ptr()}); }
+   // Dedup directory: load a slot's entry / publish a new entry (release) at a position.
+   mlir::func::FuncOp PreAggregationHTFragCacheLoad() { return get("PreAggregationHTFragCacheLoad", {ptr(), i64()}, {ptr()}); }
+   mlir::func::FuncOp PreAggregationHTFragCachePublish() { return get("PreAggregationHTFragCachePublish", {ptr(), i64(), ptr()}, {}); }
+   // Acquire points of the two tiers, placed where the runtime's memory model needs them: before
+   // reading a directory hit's key, and before reading a scratch slot another lane published.
+   mlir::func::FuncOp PreAggregationHTFragCacheAcquire() { return get("PreAggregationHTFragCacheAcquire", {}, {}); }
+   mlir::func::FuncOp PreAggregationHTFragScratchAcquire() { return get("PreAggregationHTFragScratchAcquire", {}, {}); }
+   mlir::func::FuncOp PreAggregationHTFragCacheHashLoad() { return get("PreAggregationHTFragCacheHashLoad", {ptr(), i64()}, {i64()}); }
+   mlir::func::FuncOp PreAggregationHTFragCacheHashStore() { return get("PreAggregationHTFragCacheHashStore", {ptr(), i64(), i64()}, {}); }
+   mlir::func::FuncOp PreAggregationHTFragScratchSlot() { return get("PreAggregationHTFragScratchSlot", {ptr(), i64()}, {ptr()}); }
+   mlir::func::FuncOp PreAggregationHTFragScratchLock() { return get("PreAggregationHTFragScratchLock", {ptr(), i64()}, {i64()}); }
+   mlir::func::FuncOp tryClaimScratchSlot() { return get("tryClaimScratchSlot", {ptr()}, {i32()}); }
+   // 1 iff a scratch slot's `next` marks it fully published (not empty, not mid-claim).
+   mlir::func::FuncOp scratchSlotPublished() { return get("scratchSlotPublished", {ptr()}, {i32()}); }
+   mlir::func::FuncOp PreAggregationHTFragMergeIntoLeft() { return get("PreAggregationHTFragMergeIntoLeft", {ptr(), ptr()}, {}); }
+   mlir::func::FuncOp getMergedHTBufferLen() { return get("getMergedHTBufferLen", {ptr()}, {i32()}); }
+   mlir::func::FuncOp getMergedHTBufferEntry() { return get("getMergedHTBufferEntry", {ptr(), i32()}, {ptr()}); }
+   mlir::func::FuncOp mergeFragmentsToHT(mlir::Type eqFnType, mlir::Type combineFnType) { return get("mergeFragmentsToHT", {llvmPtr(), llvmPtr(), eqFnType, combineFnType}, {}); }
+   mlir::func::FuncOp GrowingBufferCreate() { return get("GrowingBufferCreate", {i32(), i32()}, {ptr()}); }
    mlir::func::FuncOp GrowingBufferConstruct() { return get("GrowingBufferConstruct", {ptr(), i32(), i32()}, {}); }
    mlir::func::FuncOp GrowingBufferInsertWarp() { return get("GrowingBufferInsertWarp", {ptr()}, {ptr()}); }
    mlir::func::FuncOp GrowingBufferMergeIntoLeft() { return get("GrowingBufferMergeIntoLeft", {ptr(), ptr()}, {}); }
+   mlir::func::FuncOp GrowingBufferMergeBuffers() { return get("GrowingBufferMergeBuffers", {ptr(), ptr()}, {}); }
    mlir::func::FuncOp growingBufferNumChunks() { return get("growingBufferNumChunks", {ptr()}, {i32()}); }
    mlir::func::FuncOp growingBufferChunkPtr() { return get("growingBufferChunkPtr", {ptr(), i32()}, {ptr()}); }
    mlir::func::FuncOp growingBufferChunkLen() { return get("growingBufferChunkLen", {ptr(), i32()}, {i32()}); }

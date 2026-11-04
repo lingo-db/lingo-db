@@ -94,6 +94,7 @@ void populateBufferPatternsGPU(PatternRegistrar& patterns);
 void populateOAMultiMapPatternsCPU(PatternRegistrar& patterns);
 void populateOAMultiMapPatternsGPU(PatternRegistrar& patterns);
 void populateHashMapPatternsCPU(PatternRegistrar& patterns);
+void populateHashMapPatternsGPU(PatternRegistrar& patterns);
 void populateHashMultiMapPatternsCPU(PatternRegistrar& patterns);
 void populateHashMultiMapPatternsGPU(PatternRegistrar& patterns);
 void populateExternalHashIndexPatternsCPU(PatternRegistrar& patterns);
@@ -104,8 +105,11 @@ void populateViewsPatternsGPU(PatternRegistrar& patterns);
 void populateContinuousViewPatternsCPU(PatternRegistrar& patterns);
 void populateHeapPatternsCPU(PatternRegistrar& patterns);
 void populatePreAggregationPatternsCPU(PatternRegistrar& patterns);
-// Patterns/PreAggregationLookup.cpp; registered by the PreAggregation list above.
+void populatePreAggregationPatternsGPU(PatternRegistrar& patterns);
+// Patterns/PreAggregationLookup.cpp: the fragment lookup-or-insert of each target, registered by
+// the PreAggregation list of that target.
 void addPreAggrFragmentLookupPatternCPU(PatternRegistrar& patterns);
+void addPreAggrFragmentLookupPatternGPU(PatternRegistrar& patterns);
 void populateReducePatternsCPU(PatternRegistrar& patterns);
 void populateReducePatternsGPU(PatternRegistrar& patterns);
 void populateBufferingPatternsCPU(PatternRegistrar& patterns);
@@ -190,6 +194,19 @@ inline std::pair<mlir::Value, mlir::Value> getGPUScanStartStep(SubOpRewriter& re
       step = blockDimX;
    }
    return {start, step};
+}
+
+// Start and stride, as index, with which the threads of the whole grid share one range of rows:
+// thread t of block b takes the rows b*blockDim + t, + gridDim*blockDim, ... (getGPUScanStartStep
+// with batchToGPU gives the same as i32).
+inline std::pair<mlir::Value, mlir::Value> getGPUGridStride(SubOpRewriter& rewriter, mlir::Location loc) {
+   mlir::Value threadIdX = rewriter.create<mlir::gpu::ThreadIdOp>(loc, mlir::gpu::Dimension::x);
+   mlir::Value blockIdX = rewriter.create<mlir::gpu::BlockIdOp>(loc, mlir::gpu::Dimension::x);
+   mlir::Value blockDimX = rewriter.create<mlir::gpu::BlockDimOp>(loc, mlir::gpu::Dimension::x);
+   mlir::Value gridDimX = rewriter.create<mlir::gpu::GridDimOp>(loc, mlir::gpu::Dimension::x);
+   mlir::Value start = rewriter.create<mlir::arith::AddIOp>(loc, rewriter.create<mlir::arith::MulIOp>(loc, blockIdX, blockDimX), threadIdX);
+   mlir::Value stride = rewriter.create<mlir::arith::MulIOp>(loc, gridDimX, blockDimX);
+   return {start, stride};
 }
 
 // Fills the (still empty) body of a row comparator `fn`: (i8* left, i8* right) -> i1. It loads the

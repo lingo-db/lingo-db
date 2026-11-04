@@ -27,9 +27,11 @@ struct DeviceMemoryFuncs {
    // The pointers below are device runtime objects, opaque here: each backend casts them to its
    // own types (cudaRT:: or metalRT::).
    static void initializeGrowingBufferOnCPU(uint8_t* growingBuffer, int32_t capacity, int32_t typeSize);
+   static void initializePreAggrFragmentOnCPU(uint8_t* fragment, int32_t typeSize);
    static uint8_t* createHashIndexedView(uint8_t* growingBuffer);
    static uint8_t* createOpenAddressingMultiMap(uint8_t* growingBuffer, int32_t forceBloom);
    static uint8_t* initHtFromFragMetadata(uint8_t* fragment);
+   static uint8_t* createHTiteratorOnCPU(uint8_t* hashtable, int32_t typeSize);
 
    // A result table of per-simdgroup builders (metalRT::GpuResultBuilders): its template builders are
    // initialized on the host, createGpuResultBuilders allocates and initializes the device builders,

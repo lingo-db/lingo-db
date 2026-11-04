@@ -480,4 +480,15 @@ void populateHashMapPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<MergeThreadLocalHashMap>();
    patterns.add<UnwrapOptionalHashmapRefLowering>();
 }
+void populateHashMapPatternsGPU(PatternRegistrar& patterns) {
+   patterns.add<CreateHashMapLowering>();
+   patterns.add<ScanHashMapLowering>();
+   patterns.add<LookupHashMapLowering>();
+   patterns.add<PureLookupHashMapLowering>();
+   patterns.add<HashMapRefGatherOpLowering>();
+   patterns.add<ScanHashMapListLowering>();
+   patterns.add<MergeThreadLocalHashMap>();
+   patterns.add<UnwrapOptionalHashmapRefLowering>();
+}
+
 } // namespace lingodb::compiler::subop_to_cf

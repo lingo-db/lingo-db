@@ -22,6 +22,10 @@ void runtime::DeviceMemoryFuncs::initializeGrowingBufferOnCPU(uint8_t* growingBu
    assert(false);
 }
 
+void runtime::DeviceMemoryFuncs::initializePreAggrFragmentOnCPU(uint8_t* fragment, int32_t typeSize) {
+   assert(false);
+}
+
 uint8_t* runtime::DeviceMemoryFuncs::createHashIndexedView(uint8_t* growingBuffer) {
    assert(false);
    return nullptr;
@@ -33,6 +37,11 @@ uint8_t* runtime::DeviceMemoryFuncs::createOpenAddressingMultiMap(uint8_t* growi
 }
 
 uint8_t* runtime::DeviceMemoryFuncs::initHtFromFragMetadata(uint8_t* fragment) {
+   assert(false);
+   return nullptr;
+}
+
+uint8_t* runtime::DeviceMemoryFuncs::createHTiteratorOnCPU(uint8_t* hashtable, int32_t typeSize) {
    assert(false);
    return nullptr;
 }

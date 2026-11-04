@@ -551,6 +551,21 @@ def MergeIntoOp : SubOperator_Op<"merge_kernel_local_into", [SubOperator,Declare
   let assemblyFormat = [{ $kernelLocal `into` $globalState`:` type($kernelLocal) `->` type($globalState) (`combine` `:` $combineFn^)? (`eq` `:` $eqFn^)? attr-dict }];
 }
 
+def MergeOneToOneOp : SubOperator_Op<"merge_one_to_one", [SubOperator]> {
+  let summary = "merges one state into another (producing new state)";
+  // sourceState is either a single PreAggrHtFragment (legacy) or a KernelLocal array of
+  // block-local fragments (GPU direct merge: read all block-locals into the HT, no append step).
+  let arguments = (ins AnyType : $sourceState);
+  let results = (outs PreAggrHt : $destinationState);
+  let extraClassDeclaration = [{
+    llvm::SmallVector<Member> getWrittenMembers();
+    llvm::SmallVector<Member> getReadMembers();
+  }];
+  let regions = (region AnyRegion:$combineFn,AnyRegion:$eqFn);
+  let assemblyFormat = [{ type($res)  attr-dict }];
+  let assemblyFormat = [{ $sourceState `:` type($sourceState) `->` type($destinationState) (`combine` `:` $combineFn^)? (`eq` `:` $eqFn^)? attr-dict }];
+}
+
 def CreateThreadLocalOp : SubOperator_Op<"create_thread_local", [Pure]> {
     let summary = "create new thread local";
     let results = (outs ThreadLocal : $res);

@@ -32,6 +32,28 @@
 #include "Common.h"
 
 namespace lingodb::compiler::subop_to_cf {
+// Block-local pre-agg dedup directory slot count. Read ONCE from LINGODB_PREAGG_CACHE_SLOTS (default
+// the runtime's kCacheSlotsDefault), rounded DOWN to a power of two (the directory index is
+// hash & (N-1)) and clamped to [64, kMaxCacheSlots] (the shared lock bitmap statically covers
+// kMaxCacheSlots bits). The directory + inline-hash array live in GLOBAL memory, so this is not
+// bounded by the shared-mem budget. Used both for the lowering's htMask AND passed as the ctor's
+// nSlots argument -- same process + same env, so host (lowering) and device (ctor) always agree.
+inline int preaggCacheSlots(int defaultSlots, int maxSlots) {
+   static int n = [=] {
+      int v = defaultSlots;
+      if (const char* e = getenv("LINGODB_PREAGG_CACHE_SLOTS")) {
+         int p = atoi(e);
+         if (p > 0) v = p;
+      }
+      int pw = 1;
+      while (pw * 2 <= v) pw *= 2; // round down to power of two
+      v = pw;
+      if (v < 64) v = 64;
+      if (v > maxSlots) v = maxSlots;
+      return v;
+   }();
+   return n;
+}
 } // namespace lingodb::compiler::subop_to_cf
 
 #if GPU_ENABLED == 1 && CUDA_GPU_ENABLED != 1
@@ -50,6 +72,14 @@ namespace gpuRT = cudaRT;
 constexpr size_t gpuColumnBuilderSize = 0;
 constexpr size_t gpuResultBuildersHeaderSize = 0;
 constexpr size_t gpuGrowingBufferSize = sizeof(gpuRT::GrowingBuffer);
+constexpr size_t gpuPreAggrFragmentSize = sizeof(gpuRT::PreAggregationHashtableFragment);
+constexpr size_t gpuPreAggrHtSize = sizeof(gpuRT::PreAggregationHashtable);
+
+// Slot count of the GPU dedup directory: the lowering masks directory positions with it, and the
+// fragment ctor sizes the directory with it.
+inline int gpuPreAggrCacheSlots() {
+   return preaggCacheSlots(cudaRT::PreAggregationHashtableFragment::kCacheSlotsDefault, cudaRT::PreAggregationHashtableFragment::kMaxCacheSlots);
+}
 // gfx90a / CDNA2 wavefronts are 64 lanes wide; the device runtime treats one
 // hardware wavefront as a "warp", so the compiler-side warp partitioning must
 // agree (worker id = globalId/64, warps-per-block = blockDim/64). NVIDIA warps
@@ -65,6 +95,9 @@ static constexpr int kGpuLaneMaskBits = 64;
 static constexpr bool kGpuRowIndexedResultTable = true;
 constexpr size_t gpuResultTableSize(size_t numColumns) { return gpuRT::GpuResultTable::sizeFor(numColumns); }
 constexpr size_t gpuResultCursorSize = sizeof(gpuRT::GpuResultCursor);
+// The *_sync warp intrinsics name a lane mask that a diverged warp does not meet and hang (TPC-DS
+// q51), so warp collectives stay out of divergent contexts such as a nested-map body.
+static constexpr bool kGpuWarpCollectivesDivergenceSafe = false;
 // Threads per block of the fragment merge (one block per output partition). Not auto-sized: the
 // largest block that fits is slower on large merges (TPC-H q18: 2.0 ms with 1024 threads, 0.9 ms
 // with 256), and above 256 a register-heavy merge (TPC-H q7, q16: the kernel inlines the query's
