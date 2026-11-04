@@ -473,9 +473,13 @@ class CreateConstVarLenLowering : public OpConversionPattern<util::CreateConstVa
          mlir::LLVM::GlobalOp globalOp;
          {
             std::string name = "global_str_const_" + std::to_string(globalStrConstId++);
-            auto moduleOp = rewriter.getBlock()->getParentOp()->getParentOfType<ModuleOp>();
             OpBuilder::InsertionGuard guard(rewriter);
-            rewriter.setInsertionPointToStart(moduleOp.getBody());
+            if (auto gpuModule = op->getParentOfType<mlir::gpu::GPUModuleOp>()) {
+               rewriter.setInsertionPointToStart(gpuModule.getBody());
+            } else {
+               auto moduleOp = rewriter.getBlock()->getParentOp()->getParentOfType<ModuleOp>();
+               rewriter.setInsertionPointToStart(moduleOp.getBody());
+            }
             globalOp = rewriter.create<mlir::LLVM::GlobalOp>(op->getLoc(), mlir::LLVM::LLVMArrayType::get(rewriter.getI8Type(), len), true, mlir::LLVM::Linkage::Private, name, op.getStrAttr());
          }
          auto ptr = rewriter.create<mlir::LLVM::AddressOfOp>(op->getLoc(), globalOp);
@@ -573,10 +577,17 @@ class HashVarLenLowering : public OpConversionPattern<util::HashVarLen> {
    public:
    using OpConversionPattern<util::HashVarLen>::OpConversionPattern;
    LogicalResult matchAndRewrite(util::HashVarLen op, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
-      auto fn = LLVM::lookupOrCreateFn(op->getParentOfType<ModuleOp>(), "hashVarLenData", {rewriter.getIntegerType(128)}, rewriter.getI64Type()).value(); //todo: check for error
-      auto result = rewriter.create<mlir::LLVM::CallOp>(op->getLoc(), fn, mlir::ValueRange{adaptor.getVal()}).getResult();
-      rewriter.replaceOp(op, result);
-      return success();
+      if (auto gpuModuleOp = op->getParentOfType<mlir::gpu::GPUModuleOp>()) {
+         auto fn = LLVM::lookupOrCreateFn(gpuModuleOp, "hashVarLenData", {rewriter.getIntegerType(128)}, rewriter.getI64Type()).value(); //todo: check for error
+         auto result = rewriter.create<mlir::LLVM::CallOp>(op->getLoc(), fn, mlir::ValueRange{adaptor.getVal()}).getResult();
+         rewriter.replaceOp(op, result);
+         return success();
+      } else {
+         auto fn = LLVM::lookupOrCreateFn(op->getParentOfType<ModuleOp>(), "hashVarLenData", {rewriter.getIntegerType(128)}, rewriter.getI64Type()).value(); //todo: check for error
+         auto result = rewriter.create<mlir::LLVM::CallOp>(op->getLoc(), fn, mlir::ValueRange{adaptor.getVal()}).getResult();
+         rewriter.replaceOp(op, result);
+         return success();
+      }
    }
 };
 class BufferGetMemRefOpLowering : public OpConversionPattern<util::BufferGetMemRefOp> {

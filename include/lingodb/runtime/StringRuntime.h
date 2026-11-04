@@ -4,7 +4,8 @@
 
 #include "lingodb/runtime/ListRuntime.h"
 namespace lingodb::runtime {
-struct StringRuntime {
+
+struct __attribute__((annotate("alternative_prefix::cuda(\"runtime\")"))) StringRuntime {
    static bool compareEq(VarLen32 l, VarLen32 r);
    static bool compareNEq(VarLen32 l, VarLen32 r);
    static bool compareLt(VarLen32 l, VarLen32 r);

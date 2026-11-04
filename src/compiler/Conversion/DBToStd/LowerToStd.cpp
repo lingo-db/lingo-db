@@ -925,6 +925,24 @@ class CastNoneOpLowering : public OpConversionPattern<db::CastOp> {
    }
 };
 class CastOpLowering : public OpConversionPattern<db::CastOp> {
+   // NVPTX cannot lower `arith.sitofp i128 -> float` (SelectionDAG turns it into a
+   // __floattidf libcall that has no device implementation), so inside a gpu.module the
+   // conversion is expanded via the two 64-bit halves: (fp)hi * 2^64 + (fp)(unsigned)lo.
+   static mlir::Value createSIToFP(ConversionPatternRewriter& rewriter, Location loc, Value value, Type targetType) {
+      auto intType = mlir::cast<mlir::IntegerType>(value.getType());
+      if (intType.getWidth() <= 64 || !value.getParentBlock()->getParentOp()->getParentOfType<mlir::gpu::GPUModuleOp>()) {
+         return rewriter.create<arith::SIToFPOp>(loc, targetType, value);
+      }
+      auto i64Type = rewriter.getI64Type();
+      Value shiftAmount = rewriter.create<arith::ConstantOp>(loc, intType, rewriter.getIntegerAttr(intType, 64));
+      Value hi = rewriter.create<arith::TruncIOp>(loc, i64Type, rewriter.create<arith::ShRSIOp>(loc, value, shiftAmount));
+      Value lo = rewriter.create<arith::TruncIOp>(loc, i64Type, value);
+      Value hiFp = rewriter.create<arith::SIToFPOp>(loc, targetType, hi);
+      Value loFp = rewriter.create<arith::UIToFPOp>(loc, targetType, lo);
+      Value twoPow64 = rewriter.create<arith::ConstantOp>(loc, targetType, FloatAttr::get(targetType, 18446744073709551616.0));
+      return rewriter.create<arith::AddFOp>(loc, rewriter.create<arith::MulFOp>(loc, hiFp, twoPow64), loFp);
+   }
+
    public:
    using OpConversionPattern<db::CastOp>::OpConversionPattern;
    LogicalResult matchAndRewrite(db::CastOp op, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
@@ -1002,7 +1020,7 @@ class CastOpLowering : public OpConversionPattern<db::CastOp> {
             return success();
          } else if (mlir::isa<FloatType>(scalarTargetType)) {
             auto multiplier = rewriter.create<arith::ConstantOp>(loc, convertedTargetType, FloatAttr::get(convertedTargetType, powf(10, decimalSourceType.getS())));
-            value = rewriter.create<arith::SIToFPOp>(loc, convertedTargetType, value);
+            value = createSIToFP(rewriter, loc, value, convertedTargetType);
             rewriter.replaceOpWithNewOp<arith::DivFOp>(op, convertedTargetType, value, multiplier);
             return success();
          } else if (auto targetIntWidth = getIntegerWidth(scalarTargetType, false)) {

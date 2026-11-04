@@ -24,6 +24,8 @@ set(CUDA_DEVICE_RT
         FlexibleBuffer.cu
         RTDeviceFuncsIface.cu
         StringFuncs.cu
+        DateFuncs.cu
+        MathFuncs.cu
         ArrowFuncs.cu
         ResultTable.cu
         BumpAllocator.cu

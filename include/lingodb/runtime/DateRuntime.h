@@ -2,7 +2,7 @@
 #define LINGODB_RUNTIME_DATERUNTIME_H
 #include "lingodb/runtime/helpers.h"
 namespace lingodb::runtime {
-struct DateRuntime {
+struct __attribute__((annotate("alternative_prefix::cuda(\"dateRuntime\")"))) DateRuntime {
    static int64_t extractHour(int64_t date);
    static int64_t extractMinute(int64_t date);
    static int64_t extractSecond(int64_t date);
