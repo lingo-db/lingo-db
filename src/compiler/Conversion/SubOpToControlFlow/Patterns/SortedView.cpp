@@ -1,4 +1,4 @@
-// Lowering patterns for sorted views (ORDER BY).
+// Sorted views: sorting and scanning the sorted result.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -53,8 +53,9 @@ class ScanRefsSortedViewLowering : public SubOpConversionPattern<subop::ScanRefs
    }
 };
 
-void populateSortedViewPatterns(PatternRegistrar& patterns) {
+void populateSortedViewPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<SortLowering>();
    patterns.add<ScanRefsSortedViewLowering>();
 }
+
 } // namespace lingodb::compiler::subop_to_cf

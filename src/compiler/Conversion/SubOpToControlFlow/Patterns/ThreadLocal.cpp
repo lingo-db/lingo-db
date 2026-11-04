@@ -76,7 +76,7 @@ class CreateThreadLocalLowering : public SubOpConversionPattern<subop::CreateThr
    }
 };
 
-void populateThreadLocalPatterns(PatternRegistrar& patterns) {
+void populateThreadLocalPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<CreateThreadLocalLowering>();
 }
 } // namespace lingodb::compiler::subop_to_cf

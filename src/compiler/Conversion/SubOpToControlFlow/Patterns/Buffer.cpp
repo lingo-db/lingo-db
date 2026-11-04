@@ -1,4 +1,4 @@
-// Lowering patterns for growing buffers (unordered tuple storage) and their thread-local merge.
+// Buffers (growing buffers / vectors): create, materialize, iterate, merge.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -138,7 +138,7 @@ class MaterializeVectorLowering : public SubOpTupleStreamConsumerConversionPatte
    }
 };
 
-void populateBufferPatterns(PatternRegistrar& patterns) {
+void populateBufferPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<CreateBufferLowering>();
    patterns.add<ScanRefsVectorLowering>();
    patterns.add<MaterializeVectorLowering>();

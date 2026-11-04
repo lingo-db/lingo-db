@@ -1,4 +1,5 @@
-// Lowering patterns for tuple-stream operators (map, filter, rename, nested maps, loops, ...) and the catch-all gather/scatter.
+// Generic tuple-stream and control-flow ops (map, filter, rename, nested map, loops,
+// nested execution groups) plus the catch-all gather/scatter lowerings.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -448,7 +449,7 @@ class SetTrackedCountLowering : public SubOpConversionPattern<subop::SetTrackedC
    }
 };
 
-void populateTupleStreamPatterns(PatternRegistrar& patterns) {
+void populateTupleStreamPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<MapLowering>();
    patterns.add<FilterLowering>();
    patterns.add<RenameLowering>();

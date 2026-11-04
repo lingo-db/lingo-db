@@ -1,4 +1,4 @@
-// Lowering patterns for result tables (query output): create, materialize, thread-local merge, set_result.
+// Result tables: creation, materialization, merge, set_result.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -173,7 +173,7 @@ class SetResultOpLowering : public SubOpConversionPattern<subop::SetResultOp> {
    }
 };
 
-void populateResultTablePatterns(PatternRegistrar& patterns) {
+void populateResultTablePatternsCPU(PatternRegistrar& patterns) {
    patterns.add<SetResultOpLowering>();
    patterns.add<CreateTableLowering>();
    patterns.add<MaterializeTableLowering>();

@@ -1,4 +1,4 @@
-// Lowering patterns for hash multimaps (joins with duplicate keys).
+// Hash multimaps (join hash tables): create, insert, lookup, scan, gather, scatter.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -405,7 +405,7 @@ class HashMultiMapScatterOp : public SubOpTupleStreamConsumerConversionPattern<s
    }
 };
 
-void populateHashMultiMapPatterns(PatternRegistrar& patterns) {
+void populateHashMultiMapPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<CreateHashMultiMapLowering>();
    patterns.add<InsertMultiMapLowering>();
    patterns.add<LookupHashMultiMapLowering>();

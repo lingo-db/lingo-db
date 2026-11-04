@@ -1,4 +1,4 @@
-// Lowering patterns for hash maps (lookup_or_insert aggregation, joins with unique keys).
+// Hash maps: create, lookup(-or-insert), scan, gather, merge.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -470,7 +470,7 @@ class UnwrapOptionalHashmapRefLowering : public SubOpTupleStreamConsumerConversi
    }
 };
 
-void populateHashMapPatterns(PatternRegistrar& patterns) {
+void populateHashMapPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<CreateHashMapLowering>();
    patterns.add<ScanHashMapLowering>();
    patterns.add<LookupHashMapLowering>();

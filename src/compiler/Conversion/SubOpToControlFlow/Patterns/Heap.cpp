@@ -1,4 +1,4 @@
-// Lowering patterns for heaps (ORDER BY ... LIMIT).
+// Heaps (TopK): create, materialize, scan and merge.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -93,10 +93,11 @@ class MaterializeHeapLowering : public SubOpTupleStreamConsumerConversionPattern
    }
 };
 
-void populateHeapPatterns(PatternRegistrar& patterns) {
+void populateHeapPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<CreateHeapLowering>();
    patterns.add<ScanRefsHeapLowering>();
    patterns.add<MaterializeHeapLowering>();
    patterns.add<MergeThreadLocalHeap>();
 }
+
 } // namespace lingodb::compiler::subop_to_cf

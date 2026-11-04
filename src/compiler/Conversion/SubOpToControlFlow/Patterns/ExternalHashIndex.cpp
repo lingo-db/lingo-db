@@ -1,4 +1,4 @@
-// Lowering patterns for persistent hash indexes of tables (index nested-loop joins).
+// External (persistent) hash indices: get, lookup, list scan, gather.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -153,7 +153,7 @@ class GetExternalHashIndexLowering : public SubOpConversionPattern<subop::GetExt
    }
 };
 
-void populateExternalHashIndexPatterns(PatternRegistrar& patterns) {
+void populateExternalHashIndexPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<GetExternalHashIndexLowering>();
    patterns.add<ScanExternalHashIndexListLowering>();
    patterns.add<LookupExternalHashIndexLowering>();

@@ -1,4 +1,4 @@
-// Lowering patterns for simple states (a single tuple of members).
+// Simple states (single-row aggregation state): create, scan, lookup, merge.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -113,7 +113,7 @@ class CreateSimpleStateLowering : public SubOpConversionPattern<subop::CreateSim
    }
 };
 
-void populateSimpleStatePatterns(PatternRegistrar& patterns) {
+void populateSimpleStatePatternsCPU(PatternRegistrar& patterns) {
    patterns.add<CreateSimpleStateLowering>();
    patterns.add<ScanRefsSimpleStateLowering>();
    patterns.add<LookupSimpleStateLowering>();

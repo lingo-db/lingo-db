@@ -1,4 +1,4 @@
-// Lowering patterns for continuous views and references into them (begin/end/offset, gather/scatter/reduce).
+// Continuous views and their references: create, scan, gather/scatter/reduce, begin/end/offset.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -290,7 +290,7 @@ class OffsetReferenceByLowering : public SubOpTupleStreamConsumerConversionPatte
    }
 };
 
-void populateContinuousViewPatterns(PatternRegistrar& patterns) {
+void populateContinuousViewPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<CreateContinuousViewLowering>();
    patterns.add<ScanRefsContinuousViewLowering>();
    patterns.add<ContinuousRefGatherOpLowering>();

@@ -1,4 +1,4 @@
-// Lowering patterns for scans of and gathers from external tables.
+// Base tables: scanning, gathering columns, external tables.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -136,7 +136,7 @@ class GetExternalTableLowering : public SubOpConversionPattern<subop::GetExterna
    }
 };
 
-void populateTablePatterns(PatternRegistrar& patterns) {
+void populateTablePatternsCPU(PatternRegistrar& patterns) {
    patterns.add<GetExternalTableLowering>();
    patterns.add<ScanRefsTableLowering>();
    patterns.add<TableRefGatherOpLowering>();

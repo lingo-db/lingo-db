@@ -177,22 +177,6 @@ bool SubOpRewriter::shouldRewrite(mlir::Operation* op) {
    return false;
 }
 
-void SubOpRewriter::rewrite(mlir::Block* block) {
-   block->walk<WalkOrder::PreOrder>([this](mlir::Operation* op) {
-      if (shouldRewrite(op)) {
-         rewrite(op);
-         return WalkResult::skip();
-      }
-      return WalkResult::advance();
-   });
-   for (auto* op : toErase) {
-      op->dropAllReferences();
-      op->dropAllUses();
-      op->remove();
-      op->erase();
-   }
-}
-
 void SubOpRewriter::insertAndRewrite(mlir::Operation* op) {
    builder.insert(op);
    if (op->getDialect()->getNamespace() == "subop") {

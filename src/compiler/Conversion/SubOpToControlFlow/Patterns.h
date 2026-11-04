@@ -1,7 +1,5 @@
-// The typed pattern base classes, the registration entry points of the pattern files in
-// Patterns/, and the lowering helpers that are shared between them.
+// The typed pattern base classes the lowering patterns derive from.
 #pragma once
-#include "EntryStorageHelper.h"
 #include "SubOpRewriter.h"
 
 namespace lingodb::compiler::subop_to_cf {
@@ -57,43 +55,45 @@ class SubOpTupleStreamConsumerConversionPattern : public AbstractSubOpConversion
    virtual ~SubOpTupleStreamConsumerConversionPattern() {};
 };
 
-// Registers patterns into one PatternList.
+// Registers patterns into one PatternList. The target a registration belongs to is carried by the
+// NAME of the populate function doing it (...PatternsCPU), so each of those functions is a
+// complete, read-top-to-bottom manifest of the pattern set that target uses.
 class PatternRegistrar {
    PatternList& patterns;
    mlir::TypeConverter& typeConverter;
    mlir::MLIRContext* ctxt;
 
    public:
-   PatternRegistrar(PatternList& patterns, mlir::TypeConverter& typeConverter, mlir::MLIRContext* ctxt)
-      : patterns(patterns), typeConverter(typeConverter), ctxt(ctxt) {}
+   PatternRegistrar(PatternList& patterns, mlir::TypeConverter& typeConverter, mlir::MLIRContext* ctxt) : patterns(patterns), typeConverter(typeConverter), ctxt(ctxt) {}
    template <class PatternT>
    void add() { patterns.insertPattern<PatternT>(typeConverter, ctxt); }
 };
 
-// One registration function per file in Patterns/.
+// One pattern list per target and file in Patterns/.
 //
-// REGISTRATION ORDER MATTERS: SubOpRewriter::rewrite takes the FIRST registered pattern whose match
-// succeeds. The patterns of one op are mutually exclusive by the state or reference type they lower,
-// except for the catch-alls DefaultGatherOpLowering and ScatterOpLowering (TupleStream) and
-// ReduceOpLowering (Reduce), which must be registered after every other pattern of their op.
-// getCPUPatternList (SubOpToControlFlow.cpp) calls these in an order that guarantees this.
-void populateResultTablePatterns(PatternRegistrar& patterns);
-void populateSimpleStatePatterns(PatternRegistrar& patterns);
-void populateThreadLocalPatterns(PatternRegistrar& patterns);
-void populateTablePatterns(PatternRegistrar& patterns);
-void populateBufferPatterns(PatternRegistrar& patterns);
-void populateHashMapPatterns(PatternRegistrar& patterns);
-void populateHashMultiMapPatterns(PatternRegistrar& patterns);
-void populateExternalHashIndexPatterns(PatternRegistrar& patterns);
-void populateSortedViewPatterns(PatternRegistrar& patterns);
-void populateViewsPatterns(PatternRegistrar& patterns);
-void populateContinuousViewPatterns(PatternRegistrar& patterns);
-void populateHeapPatterns(PatternRegistrar& patterns);
-void populatePreAggregationPatterns(PatternRegistrar& patterns);
-void populateReducePatterns(PatternRegistrar& patterns);
-void populateTupleStreamPatterns(PatternRegistrar& patterns);
+// REGISTRATION ORDER IS LOAD-BEARING: SubOpRewriter::rewrite takes the FIRST pattern whose match
+// succeeds. Most patterns discriminate on the state type they lower and so are mutually exclusive,
+// but the catch-alls (they match unconditionally) must come last: DefaultGatherOpLowering and
+// ScatterOpLowering in TupleStream, ReduceOpLowering in ReduceLock. getCPUPatternList()
+// (SubOpToControlFlow.cpp) calls the files in an order that guarantees this.
+void populateResultTablePatternsCPU(PatternRegistrar& patterns);
+void populateSimpleStatePatternsCPU(PatternRegistrar& patterns);
+void populateThreadLocalPatternsCPU(PatternRegistrar& patterns);
+void populateTablePatternsCPU(PatternRegistrar& patterns);
+void populateBufferPatternsCPU(PatternRegistrar& patterns);
+void populateHashMapPatternsCPU(PatternRegistrar& patterns);
+void populateHashMultiMapPatternsCPU(PatternRegistrar& patterns);
+void populateExternalHashIndexPatternsCPU(PatternRegistrar& patterns);
+void populateSortedViewPatternsCPU(PatternRegistrar& patterns);
+void populateViewsPatternsCPU(PatternRegistrar& patterns);
+void populateContinuousViewPatternsCPU(PatternRegistrar& patterns);
+void populateHeapPatternsCPU(PatternRegistrar& patterns);
+void populatePreAggregationPatternsCPU(PatternRegistrar& patterns);
+// Patterns/PreAggregationLookup.cpp; registered by the PreAggregation list above.
+void addPreAggrFragmentLookupPatternCPU(PatternRegistrar& patterns);
+void populateReducePatternsCPU(PatternRegistrar& patterns);
+void populateTupleStreamPatternsCPU(PatternRegistrar& patterns);
 
-// Shared helpers (defined in the pattern file named next to them).
 void implementBufferIteration(bool parallel, mlir::Value bufferIterator, mlir::Type entryType, mlir::Location loc, SubOpRewriter& rewriter, mlir::TypeConverter& typeConverter, mlir::Operation* op, std::function<void(SubOpRewriter& rewriter, mlir::Value)> fn); // Patterns/Buffer.cpp
 void implementAtomicReduce(subop::ReduceOp reduceOp, SubOpRewriter& rewriter, mlir::Value valueRef, ColumnMapping& mapping); // Patterns/Reduce.cpp
 
@@ -116,4 +116,5 @@ inline void buildRowCompareBody(SubOpRewriter& rewriter, mlir::Location loc, mli
       });
    });
 }
+
 } // namespace lingodb::compiler::subop_to_cf

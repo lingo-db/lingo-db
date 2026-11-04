@@ -16,7 +16,9 @@ add_mlir_conversion_library(MLIRSubOpToControlFlow
         Patterns/ContinuousView.cpp
         Patterns/Heap.cpp
         Patterns/PreAggregation.cpp
+        Patterns/PreAggregationLookup.cpp
         Patterns/Reduce.cpp
+        Patterns/ReduceLock.cpp
         Patterns/TupleStream.cpp
 
         ADDITIONAL_HEADER_DIRS

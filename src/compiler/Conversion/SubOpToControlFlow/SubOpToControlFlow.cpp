@@ -25,25 +25,24 @@ struct SubOpToControlFlowLoweringPass
 PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* ctxt) {
    PatternList patterns;
    PatternRegistrar registrar(patterns, typeConverter, ctxt);
-   populateResultTablePatterns(registrar);
-   populateSimpleStatePatterns(registrar);
-   populateThreadLocalPatterns(registrar);
-   populateTablePatterns(registrar);
-   populateBufferPatterns(registrar);
-   populateHashMapPatterns(registrar);
-   populateHashMultiMapPatterns(registrar);
-   populateExternalHashIndexPatterns(registrar);
-   populateSortedViewPatterns(registrar);
-   populateViewsPatterns(registrar);
-   populateContinuousViewPatterns(registrar);
-   populateHeapPatterns(registrar);
-   populatePreAggregationPatterns(registrar);
-   populateReducePatterns(registrar);
-   populateTupleStreamPatterns(registrar);
+   populateResultTablePatternsCPU(registrar);
+   populateSimpleStatePatternsCPU(registrar);
+   populateThreadLocalPatternsCPU(registrar);
+   populateTablePatternsCPU(registrar);
+   populateBufferPatternsCPU(registrar);
+   populateHashMapPatternsCPU(registrar);
+   populateHashMultiMapPatternsCPU(registrar);
+   populateExternalHashIndexPatternsCPU(registrar);
+   populateSortedViewPatternsCPU(registrar);
+   populateViewsPatternsCPU(registrar);
+   populateContinuousViewPatternsCPU(registrar);
+   populateHeapPatternsCPU(registrar);
+   populatePreAggregationPatternsCPU(registrar);
+   populateReducePatternsCPU(registrar);
+   populateTupleStreamPatternsCPU(registrar);
    return patterns;
 }
 void handleExecutionStepCPU(PatternList& patternList, subop::ExecutionStepOp step, subop::ExecutionGroupOp executionGroup, mlir::IRMapping& mapping, mlir::TypeConverter& typeConverter) {
-   // llvm::dbgs() << "[CPU] HANDLING STEP " << step << "\n";
    SubOpRewriter rewriter(patternList, step, mapping);
 
    for (auto [param, arg, isThreadLocal] : llvm::zip(step.getInputs(), step.getSubOps().front().getArguments(), step.getIsThreadLocal())) {
@@ -65,7 +64,6 @@ void handleExecutionStepCPU(PatternList& patternList, subop::ExecutionStepOp ste
       ops.push_back(&op);
    }
    for (auto* op : ops) {
-      // llvm::dbgs() << "====OP: " << *op <<"\n";
       rewriter.rewrite(op, executionGroup);
    }
    auto returnOp = mlir::cast<subop::ExecutionStepReturnOp>(step.getSubOps().front().getTerminator());

@@ -1,4 +1,4 @@
-// Lowering patterns for arrays, hash-indexed views and segment-tree views.
+// Hash-indexed views, segment-tree views (window frames) and arrays.
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -182,7 +182,6 @@ class LookupHashIndexedViewLowering : public SubOpTupleStreamConsumerConversionP
       Value refValid = rewriter.create<util::PtrTagMatches>(loc, rewriter.getI1Type(), ptr, hash);
       ptr = rewriter.create<util::UnTagPtr>(loc, ptr.getType(), ptr);
       Value matches = rewriter.create<util::PackOp>(loc, ValueRange{ptr, hash, refValid});
-
       mapping.define(lookupOp.getRef(), matches);
       rewriter.replaceTupleStream(lookupOp, mapping);
    }
@@ -232,7 +231,7 @@ class CreateHashIndexedViewLowering : public SubOpConversionPattern<subop::Creat
    }
 };
 
-void populateViewsPatterns(PatternRegistrar& patterns) {
+void populateViewsPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<CreateHashIndexedViewLowering>();
    patterns.add<LookupHashIndexedViewLowering>();
    patterns.add<ScanListLowering>();

@@ -1,5 +1,6 @@
 // The SubOp rewriter: a custom, single-walk pattern driver for the lowering.
 #pragma once
+#include "EntryStorageHelper.h"
 #include "PatternBase.h"
 
 namespace lingodb::compiler::subop_to_cf {
@@ -84,7 +85,6 @@ class SubOpRewriter {
       OpTy res = builder.create<OpTy>(location, std::forward<Args>(args)...);
       if (res->getDialect()->getNamespace() == "subop" || mlir::isa<mlir::UnrealizedConversionCastOp>(res.getOperation())) {
          toRewrite.push_back(res.getOperation());
-         //   rewrite(res.getOperation());
       }
       return res;
    }
@@ -100,7 +100,6 @@ class SubOpRewriter {
       results.assign(opResults.begin(), opResults.end());
       if (res->getDialect()->getNamespace() == "subop" || mlir::isa<mlir::UnrealizedConversionCastOp>(res.getOperation())) {
          toRewrite.push_back(res.getOperation());
-         //   rewrite(res.getOperation());
       }
    }
    void registerOpInserted(mlir::Operation* op);
@@ -167,7 +166,6 @@ class SubOpRewriter {
    void rewrite(mlir::Operation* op, mlir::Operation* before = nullptr);
 
    bool shouldRewrite(mlir::Operation* op);
-   void rewrite(mlir::Block* block);
    void insert(mlir::Operation* op) {
       builder.insert(op);
       registerOpInserted(op);
