@@ -73,7 +73,11 @@ class LookupSimpleStateLowering : public SubOpTupleStreamConsumerConversionPatte
    public:
    using SubOpTupleStreamConsumerConversionPattern<subop::LookupOp>::SubOpTupleStreamConsumerConversionPattern;
    LogicalResult match(subop::LookupOp lookupOp) const override {
-      if (!mlir::isa<subop::SimpleStateType>(lookupOp.getState().getType())) return failure();
+      auto stateType = lookupOp.getState().getType();
+      if (mlir::isa<subop::KernelLocalType>(stateType)) {
+         stateType = mlir::cast<subop::KernelLocalType>(stateType).getWrapped();
+      }
+      if (!mlir::isa<subop::SimpleStateType>(stateType)) return failure();
       return success();
    }
 

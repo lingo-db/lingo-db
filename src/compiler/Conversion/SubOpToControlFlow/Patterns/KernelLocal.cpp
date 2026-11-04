@@ -462,6 +462,19 @@ class CreateKernelLocalOpLoweringCPU : public SubOpConversionPattern<subop::Crea
       mlir::Value headerBytes = rewriter.create<arith::ConstantIndexOp>(loc, kKernelLocalHeaderBytes);
       mlir::Value allocSize = rewriter.create<arith::AddIOp>(loc, headerBytes, rewriter.create<arith::MulIOp>(loc, numSlots, fullSlot));
       mlir::Value arrayPtr = rt::DeviceMemoryFuncs::getZeroedPtrForArray(rewriter, loc)({allocSize})[0];
+      if (auto simpleStateType = mlir::dyn_cast<subop::SimpleStateType>(wrappedType); simpleStateType && !createKernelLocalOp.getInitFn().empty()) {
+         // The init values, computed on the host into one state, then copied to every slot.
+         auto loweredRefType = mlir::cast<util::RefType>(typeConverter->convertType(wrappedType));
+         mlir::Value hostState = rewriter.create<util::AllocaOp>(loc, loweredRefType, mlir::Value());
+         mlir::Block* initBlock = &createKernelLocalOp.getInitFn().front().getOperations().front().getRegion(0).front();
+         EntryStorageHelper storageHelper(createKernelLocalOp, simpleStateType.getMembers(), false, typeConverter);
+         rewriter.inlineBlock<tuples::ReturnOpAdaptor>(initBlock, {}, [&](tuples::ReturnOpAdaptor returnOpAdaptor) {
+            storageHelper.storeOrderedValues(hostState, returnOpAdaptor.getResults(), rewriter, loc);
+         });
+         mlir::Value hostStateI8 = rewriter.create<util::GenericMemrefCastOp>(loc, rewriter.getI8PtrType(), hostState);
+         mlir::Value firstState = rewriter.create<util::ArrayElementPtrOp>(loc, rewriter.getI8PtrType(), arrayPtr, rewriter.create<arith::AddIOp>(loc, headerBytes, markerBytes));
+         rt::DeviceMemoryFuncs::fillKernelLocalSlots(rewriter, loc)({firstState, fullSlot, numSlots, hostStateI8, stateSize});
+      }
 
       rewriter.replaceOp(createKernelLocalOp, arrayPtr);
       return mlir::success();

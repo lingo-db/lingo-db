@@ -10,6 +10,8 @@ namespace lingodb::runtime {
 struct DeviceMemoryFuncs {
    static uint8_t* getPtrForArray(const uint64_t arraySize);
    static uint8_t* getZeroedPtrForArray(const uint64_t arraySize);
+   // Initializes the slots of a kernel-local simple state with its init values (hostState).
+   static void fillKernelLocalSlots(uint8_t* firstSlotState, size_t slotStride, size_t numSlots, uint8_t* hostState, size_t stateSize);
    static void freePtrForArray(uint8_t* arrayPtr);
    // Device-fixed cap on resident blocks; persistent local-state slot arrays are
    // sized for this (x 1 per block, x warps per block, or x 1024 threads, by locality). See DeviceMemoryManager.

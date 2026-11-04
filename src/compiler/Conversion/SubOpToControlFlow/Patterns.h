@@ -107,6 +107,7 @@ void populatePreAggregationPatternsCPU(PatternRegistrar& patterns);
 // Patterns/PreAggregationLookup.cpp; registered by the PreAggregation list above.
 void addPreAggrFragmentLookupPatternCPU(PatternRegistrar& patterns);
 void populateReducePatternsCPU(PatternRegistrar& patterns);
+void populateReducePatternsGPU(PatternRegistrar& patterns);
 void populateBufferingPatternsCPU(PatternRegistrar& patterns);
 void populateBufferingPatternsGPU(PatternRegistrar& patterns);
 void populateTupleStreamPatternsCPU(PatternRegistrar& patterns);

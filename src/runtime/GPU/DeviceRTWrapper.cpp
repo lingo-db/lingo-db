@@ -31,6 +31,12 @@ uint8_t* runtime::DeviceMemoryFuncs::getZeroedPtrForArray(const uint64_t arraySi
    return p;
 }
 
+void runtime::DeviceMemoryFuncs::fillKernelLocalSlots(uint8_t* firstSlotState, size_t slotStride, size_t numSlots, uint8_t* hostState, size_t stateSize) {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   assert(executionContext);
+   executionContext->getGPUMemManager().fillSlots(firstSlotState, slotStride, numSlots, hostState, stateSize);
+}
+
 void runtime::DeviceMemoryFuncs::freePtrForArray(uint8_t* arrayPtr) {
    auto* executionContext = runtime::getCurrentExecutionContext();
    // std::cout << "[DeviceMemoryFuncs::getPtrForArray()]ExecCTX_ptr = " << (void*) executionContext << " " << arraySize << "\n";

@@ -96,5 +96,9 @@ void populateReducePatternsCPU(PatternRegistrar& patterns) {
    patterns.add<LockLowering>();
    patterns.add<ReduceOpLowering>();
 }
+void populateReducePatternsGPU(PatternRegistrar& patterns) {
+   patterns.add<LockLowering>(); // GroupJoin probe per-entry lock
+   patterns.add<ReduceOpLowering>();
+}
 
 } // namespace lingodb::compiler::subop_to_cf
