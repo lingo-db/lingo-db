@@ -95,6 +95,9 @@ class SplitGenericScan : public mlir::RewritePattern {
       if (scanOp->hasAttr("sequential")) {
          scanRefsOp.getDefiningOp()->setAttr("sequential", rewriter.getUnitAttr());
       }
+      if (auto tkId = scanOp->getAttr("topk_id")) { // TopK heap read-out: keep the comparator id
+         scanRefsOp.getDefiningOp()->setAttr("topk_id", tkId);
+      }
       rewriter.replaceOpWithNewOp<subop::GatherOp>(op, scanRefsOp, refRef, scanOp.getMapping());
 
       return mlir::success();

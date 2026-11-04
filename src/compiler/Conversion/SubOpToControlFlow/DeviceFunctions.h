@@ -86,6 +86,14 @@ class DeviceFunctions {
    mlir::func::FuncOp reserveGlobalBufferOnce() { return get("reserveGlobalBufferOnce", {ptr(), i32()}, {}); }
    mlir::func::FuncOp bufferAppendLockFree() { return get("bufferAppendLockFree", {ptr(), ptr()}, {}); }
 
+   // --- heaps (TopK) ---
+   mlir::func::FuncOp HeapConstruct() { return get("HeapConstruct", {ptr(), i32(), i32()}, {}); }
+   mlir::func::FuncOp HeapInsert(mlir::Type cmpFnType) { return get("HeapInsert", {ptr(), ptr(), cmpFnType, ptr(), i32Ptr()}, {}); }
+   mlir::func::FuncOp HeapCount() { return get("HeapCount", {ptr()}, {i32()}); }
+   mlir::func::FuncOp HeapMergeIntoLeft(mlir::Type cmpFnType) { return get("HeapMergeIntoLeft", {ptr(), ptr(), cmpFnType}, {}); }
+   mlir::func::FuncOp HeapAppendToGlobal() { return get("HeapAppendToGlobal", {ptr(), ptr()}, {}); }
+   mlir::func::FuncOp HeapSortToBufferCoop(mlir::Type cmpFnType) { return get("HeapSortToBufferCoop", {ptr(), cmpFnType}, {ptr()}); }
+
    // --- merging kernel-local state into the global state ---
    mlir::func::FuncOp mergeThreadToGlobal(mlir::Type mergeFnType) { return get("mergeThreadToGlobal", {ptr(), ptr(), ptr(), mergeFnType, i32()}, {}); }
    mlir::func::FuncOp mergeWarpToGlobal(mlir::Type mergeFnType) { return get("mergeWarpToGlobal", {ptr(), ptr(), ptr(), mergeFnType, i32()}, {}); }
@@ -95,6 +103,7 @@ class DeviceFunctions {
    mlir::func::FuncOp sortGrowingBufferCoop(mlir::Type cmpFnType) { return get("sortGrowingBufferCoop", {ptr(), cmpFnType, ptr(), ptr()}, {}); }
    mlir::func::FuncOp sortFlattenSegments() { return get("sortFlattenSegments", {ptr(), ptr()}, {}); }
    mlir::func::FuncOp sortTiles(mlir::Type cmpFnType) { return get("sortTiles", {ptr(), i32(), i32(), cmpFnType}, {}); }
+   mlir::func::FuncOp HeapSortTiles(mlir::Type cmpFnType) { return get("HeapSortTiles", {ptr(), ptr(), cmpFnType}, {}); }
    mlir::func::FuncOp sortMergeRows(mlir::Type cmpFnType) { return get("sortMergeRows", {ptr(), ptr(), i32(), i32(), i32(), cmpFnType}, {}); }
 
    // --- result tables ---

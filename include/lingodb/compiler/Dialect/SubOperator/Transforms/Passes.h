@@ -26,6 +26,7 @@ std::unique_ptr<mlir::Pass> createParallelizeGPUPass();
 std::unique_ptr<mlir::Pass> createSpecializeGPUPass();
 std::unique_ptr<mlir::Pass> createSplitToDevicesPass();
 std::unique_ptr<mlir::Pass> createInsertGPUWarpBuffersPass();
+std::unique_ptr<mlir::Pass> createTagHeapOpsPass();
 
 void registerSubOpTransformations();
 } // end namespace subop

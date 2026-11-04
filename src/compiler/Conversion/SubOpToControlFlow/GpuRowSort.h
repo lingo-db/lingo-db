@@ -18,6 +18,8 @@ class GpuRowSort {
    // `rows` (n rows, after the step kernel flattened the GrowingBuffer into them with
    // sortFlattenSegments) sorted, in `rows` or `spare`; returns which.
    mlir::Value sortRows(mlir::Value rows, mlir::Value spare, mlir::Value n);
+   // The TopK gather's rows sorted, in a new buffer it returns.
+   mlir::Value sortGather(mlir::Value gather);
    // The merge levels sortRows runs on n rows (i32); with an even count the rows end up in `rows`.
    mlir::Value numMergeLevels(mlir::Value n);
 
@@ -30,6 +32,7 @@ class GpuRowSort {
 
    // The phases: tile sort (in place, or from the gather) and the merge levels after it.
    void sortTiles(mlir::Value rows, mlir::Value n);
+   void sortGatherTiles(mlir::Value gather, mlir::Value rows);
    mlir::Value mergeLevels(mlir::Value rows, mlir::Value spare, mlir::Value n);
    // The run width after the tile phase (metalRT::sortTileRows), i32.
    mlir::Value tileRows();

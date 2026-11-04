@@ -24,6 +24,7 @@ set(CUDA_DEVICE_RT
         FlexibleBuffer.cu
         LazyJoinHashtable.cu
         PreAggregationHashTable.cu
+        GpuHeap.cu
         RTDeviceFuncsIface.cu
         Sort.cu
         StringFuncs.cu

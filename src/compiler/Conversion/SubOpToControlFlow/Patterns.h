@@ -105,6 +105,7 @@ void populateViewsPatternsCPU(PatternRegistrar& patterns);
 void populateViewsPatternsGPU(PatternRegistrar& patterns);
 void populateContinuousViewPatternsCPU(PatternRegistrar& patterns);
 void populateHeapPatternsCPU(PatternRegistrar& patterns);
+void populateHeapPatternsGPU(PatternRegistrar& patterns);
 void populatePreAggregationPatternsCPU(PatternRegistrar& patterns);
 void populatePreAggregationPatternsGPU(PatternRegistrar& patterns);
 // Patterns/PreAggregationLookup.cpp: the fragment lookup-or-insert of each target, registered by
@@ -154,6 +155,7 @@ KernelLocalSlot resolveKernelLocalSlot(SubOpRewriter& rewriter, mlir::Value arra
 
 void implementBufferIteration(bool parallel, mlir::Value bufferIterator, mlir::Type entryType, mlir::Location loc, SubOpRewriter& rewriter, mlir::TypeConverter& typeConverter, mlir::Operation* op, std::function<void(SubOpRewriter& rewriter, mlir::Value)> fn); // Patterns/Buffer.cpp
 void implementAtomicReduce(subop::ReduceOp reduceOp, SubOpRewriter& rewriter, mlir::Value valueRef, ColumnMapping& mapping); // Patterns/Reduce.cpp
+mlir::func::FuncOp buildHeapCompareDeviceFn(int64_t topkId, SubOpRewriter& rewriter, mlir::TypeConverter* typeConverter, mlir::Location loc); // Patterns/Heap.cpp
 // The view struct of an OA multimap (a join's hash table) as generated code reads it, by tuple
 // index: {ht, htMask, maxWalk, htSize, bytes, bloom, bloomMask}. Patterns/OAMultiMap.cpp
 namespace OAMultiMapView {

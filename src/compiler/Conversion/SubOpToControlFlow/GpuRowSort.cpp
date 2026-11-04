@@ -52,6 +52,12 @@ void GpuRowSort::sortTiles(Value rows, Value n) {
    launch(kernel(decl, 3, threadgroupComparator()), {rows, n, typeSize});
 }
 
+void GpuRowSort::sortGatherTiles(Value gather, Value rows) {
+   func::FuncOp decl = deviceFns(rewriter).HeapSortTiles(cmpFn.getFunctionType());
+   decl.setArgAttr(2, kThreadgroupPointersAttr, UnitAttr::get(rewriter.getContext()));
+   launch(kernel(decl, 2, threadgroupComparator()), {gather, rows});
+}
+
 Value GpuRowSort::tileRows() {
    Value tileBytes = rewriter.create<arith::ConstantIntOp>(loc, kGpuSortTileBytes - 8, 32);
    Value perRow = rewriter.create<arith::AddIOp>(loc, typeSize, rewriter.create<arith::ConstantIntOp>(loc, 2 * sizeof(int32_t), 32));
@@ -114,6 +120,17 @@ Value GpuRowSort::mergeLevels(Value rows, Value spare, Value n) {
 
 Value GpuRowSort::sortRows(Value rows, Value spare, Value n) {
    sortTiles(rows, n);
+   return mergeLevels(rows, spare, n);
+}
+
+Value GpuRowSort::sortGather(Value gather) {
+   Value countPtr = rewriter.create<util::ArrayElementPtrOp>(loc, rewriter.getI8PtrType(), gather, rewriter.create<arith::ConstantIndexOp>(loc, gpuTopKGatherCountOffset));
+   Value n = rewriter.readI32FromDevice(loc, countPtr);
+   Value bytes = rewriter.create<arith::MulIOp>(loc, rewriter.create<arith::IndexCastUIOp>(loc, rewriter.getIndexType(), n),
+                                                rewriter.create<arith::IndexCastUIOp>(loc, rewriter.getIndexType(), typeSize));
+   Value rows = rt::DeviceMemoryFuncs::getPtrForArray(rewriter, loc)({bytes})[0];
+   Value spare = rt::DeviceMemoryFuncs::getPtrForArray(rewriter, loc)({bytes})[0];
+   sortGatherTiles(gather, rows);
    return mergeLevels(rows, spare, n);
 }
 

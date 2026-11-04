@@ -13,6 +13,30 @@ class StateContextSwitchLowering : public SubOpConversionPattern<subop::StateCon
 
    LogicalResult matchAndRewrite(subop::StateContextSwitchOp op, OpAdaptor adaptor, SubOpRewriter& rewriter) const override {
       auto loc = op->getLoc();
+      // TopK heap: the merge target, a TopKGather, is created directly on the device. fromDevice
+      // never happens (it is read on the GPU), so the device pointer passes through.
+      if (auto heapType = mlir::dyn_cast<subop::HeapType>(op.getType())) {
+         if (op.getDirectionAttr().getValue() == subop::DataMovementDirection::toDevice) {
+            EntryStorageHelper storageHelper(op, heapType.getMembers(), heapType.hasLock(), typeConverter);
+            mlir::Value entrySize = rewriter.create<util::SizeOfOp>(loc, rewriter.getIndexType(), storageHelper.getStorageType());
+            mlir::Value entrySizeI32 = rewriter.create<mlir::arith::IndexCastUIOp>(loc, rewriter.getI32Type(), entrySize);
+            mlir::Value maxElements = rewriter.create<mlir::arith::ConstantIntOp>(loc, heapType.getMaxElements(), 32);
+            // Gather-buffer capacity = numSlots * K, where numSlots = maxResidentBlocks*warpsPerBlock + pad
+            // matches the warp-local heap array sizing (CreateKernelLocalOpLoweringCPU). The
+            // merge appends every local heap's <=K survivors here without bounding; the scan sorts
+            // and truncates to K. Generously bounds the total so the append can never overflow.
+            mlir::Value maxBlocksI32 = rt::DeviceMemoryFuncs::getMaxResidentBlocks(rewriter, loc)({})[0];
+            mlir::Value warpsPerBlock = rewriter.create<mlir::arith::ConstantIntOp>(loc, kGpuWarpsPerBlock, 32);
+            mlir::Value padSlots = rewriter.create<mlir::arith::ConstantIntOp>(loc, kKernelLocalPadSlots, 32);
+            mlir::Value numSlotsI32 = rewriter.create<mlir::arith::AddIOp>(loc, rewriter.create<mlir::arith::MulIOp>(loc, maxBlocksI32, warpsPerBlock), padSlots);
+            mlir::Value capacityI32 = rewriter.create<mlir::arith::MulIOp>(loc, numSlotsI32, maxElements);
+            mlir::Value deviceHeap = rt::DeviceMemoryFuncs::gpuHeapCreateGlobal(rewriter, loc)({maxElements, entrySizeI32, capacityI32})[0];
+            rewriter.replaceOp(op, deviceHeap);
+         } else {
+            rewriter.replaceOp(op, adaptor.getInput());
+         }
+         return mlir::success();
+      }
       mlir::Value resultRef;
       mlir::Value typeSize;
       if (mlir::isa<subop::SimpleStateType>(op.getType())) {

@@ -4,6 +4,7 @@
 #include "LazyJoinHashtable.cu"
 #include "OpenAddressingMultiMap.cu"
 #include "PreAggregationHashTable.cu"
+#include "GpuHeap.cu"
 #include "Properties.cu"
 #include "BumpAllocator.cu"
 #include "ResultTableFinish.cu"

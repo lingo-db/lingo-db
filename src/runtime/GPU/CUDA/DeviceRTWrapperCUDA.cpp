@@ -3,6 +3,7 @@
 #include "lingodb/runtime/ArrowColumn.h"
 #include "lingodb/runtime/ArrowTypeDescription.h"
 #include "lingodb/runtime/GPU/CUDA/CudaMemPool.cuh"
+#include "lingodb/runtime/GPU/CUDA/GpuHeap.cuh"
 #include "lingodb/runtime/GPU/CUDA/GrowingBuffer.cuh"
 #include "lingodb/runtime/GPU/CUDA/LazyJoinHashtable.cuh"
 #include "lingodb/runtime/GPU/CUDA/OpenAddressingMultiMap.cuh"
@@ -52,6 +53,9 @@ uint8_t* runtime::DeviceMemoryFuncs::initHtFromFragMetadata(uint8_t* fragment) {
 
 uint8_t* runtime::DeviceMemoryFuncs::createHTiteratorOnCPU(uint8_t* hashtable, int32_t typeSize) {
    return getCPUIteratorHt(reinterpret_cast<cudaRT::PreAggregationHashtable*>(hashtable), typeSize);
+}
+uint8_t* runtime::DeviceMemoryFuncs::gpuHeapCreateGlobal(uint32_t maxElements, uint32_t typeSize, uint32_t capacity) {
+   return ::gpuHeapCreateGlobal(maxElements, typeSize, capacity);
 }
 // cudaRT result tables are GpuResultTables (kGpuRowIndexedResultTable); these are metalRT's.
 void runtime::DeviceMemoryFuncs::initGpuColumnBuilderOnCPU(uint8_t* builderPtr, int32_t typeSize, runtime::VarLen32 typeDescr) {

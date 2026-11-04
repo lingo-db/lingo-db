@@ -15,6 +15,7 @@ mlir::Value kernelLocalStateSize(SubOpRewriter& rewriter, mlir::Location loc, ml
    }
    if (mlir::isa<subop::PreAggrHtFragmentType>(wrapped)) return rewriter.create<mlir::arith::ConstantIndexOp>(loc, gpuPreAggrFragmentSize);
    if (mlir::isa<subop::BufferType>(wrapped)) return rewriter.create<mlir::arith::ConstantIndexOp>(loc, gpuGrowingBufferSize);
+   if (mlir::isa<subop::HeapType>(wrapped)) return rewriter.create<mlir::arith::ConstantIndexOp>(loc, gpuTopKHeapSize);
    if (mlir::isa<subop::PreAggrHtType>(wrapped)) return rewriter.create<mlir::arith::ConstantIndexOp>(loc, gpuPreAggrHtSize);
    llvm_unreachable("unknown kernel-local state type");
 }
@@ -130,6 +131,11 @@ KernelLocalSlot resolveKernelLocalSlot(SubOpRewriter& rewriter, mlir::Value arra
             auto ctorFn = deviceFns(rewriter).GrowingBufferConstruct();
             mlir::Value cap = b.create<mlir::arith::ConstantIntOp>(loc, kDefaultBufferCapacity, 32);
             b.create<mlir::func::CallOp>(loc, ctorFn, mlir::ValueRange{statePtr, cap, typeSizeI32});
+         } else if (mlir::isa<subop::HeapType>(wrapped)) {
+            // construct the per-block heap slot: allocate its data array + init bookkeeping.
+            auto ctorFn = deviceFns(rewriter).HeapConstruct();
+            mlir::Value maxElems = b.create<mlir::arith::ConstantIntOp>(loc, info.heapMaxElements, 32);
+            b.create<mlir::func::CallOp>(loc, ctorFn, mlir::ValueRange{statePtr, maxElems, typeSizeI32});
          } else { // PreAggrHtFragment
             // Use the scratch-allocating ctor variant when the thread-private scratch agg path is on.
             static const bool useScratch = true; // warp-local scratch aggregation now always on
@@ -283,6 +289,20 @@ class MergeIntoOpLoweringGPU : public SubOpConversionPattern<subop::MergeIntoOp>
             rewriter.create<mlir::func::CallOp>(loc, mergeIntoDeviceFunc, mlir::ValueRange{dst, src});
             rewriter.create<mlir::func::ReturnOp>(loc);
          });
+      } else if (mlir::isa<subop::HeapType>(wrappedReturnType)) {
+         // TopK: merge each block-local heap into the global heap, reusing the heap's comparator
+         // (rebuilt as a device function, threaded through the topk_id on this merge op).
+         int64_t topkId = mergeIntoOp->getAttrOfType<mlir::IntegerAttr>("topk_id").getInt();
+         mlir::func::FuncOp cmpFn = buildHeapCompareDeviceFn(topkId, rewriter, typeConverter, loc);
+         auto cmpFnType = cmpFn.getFunctionType();
+         mlir::func::FuncOp heapMergeFn = deviceFns(rewriter).HeapMergeIntoLeft(cmpFnType);
+         rewriter.atStartOf(mergeDeviceFuncBody, [&](SubOpRewriter& rewriter) {
+            mlir::Value dst = mergeDeviceFuncBody->getArgument(0);
+            mlir::Value src = mergeDeviceFuncBody->getArgument(1);
+            mlir::Value cmpPtr = rewriter.create<mlir::func::ConstantOp>(loc, cmpFnType, SymbolRefAttr::get(rewriter.getStringAttr(cmpFn.getSymName())));
+            rewriter.create<mlir::func::CallOp>(loc, heapMergeFn, mlir::ValueRange{dst, src, cmpPtr});
+            rewriter.create<mlir::func::ReturnOp>(loc);
+         });
       } else {
          llvm::dbgs() << "UNKNOWN  TYPE " << wrappedReturnType << "\n";
          assert(0);
@@ -372,6 +392,32 @@ class MergeIntoOpLoweringGPU : public SubOpConversionPattern<subop::MergeIntoOp>
                mlir::Value reserveCountI32 = rewriter.create<mlir::arith::IndexCastUIOp>(loc, rewriter.getI32Type(), reserveCount);
                rewriter.create<mlir::func::CallOp>(loc, reserveFn, mlir::ValueRange{refGlobal, reserveCountI32});
                rewriter.create<mlir::func::CallOp>(loc, appendFn, mlir::ValueRange{refGlobal, slot.statePtr});
+            } else if (mlir::isa<subop::HeapType>(wrappedReturnType)) {
+               // TopK: the leader of each local heap appends its rows to the TopKGather
+               // (HeapAppendToGlobal); the read-out sorts them and emits the first K.
+               auto heapAppendFn = deviceFns(rewriter).HeapAppendToGlobal();
+               // Exactly one thread per local heap appends it once. The slot is shared by all threads
+               // that map to `localWorker`, so the appending "leader" must match the locality: a
+               // thread-block-local heap is owned by the whole block (thread 0 appends), a warp-local
+               // heap by 32 lanes (lane 0), a thread-local heap by a single thread (it appends itself).
+               // Using a warp leader unconditionally double-appends a block-local heap once per warp.
+               mlir::Value tidH = rewriter.create<mlir::gpu::ThreadIdOp>(loc, mlir::gpu::Dimension::x);
+               mlir::Value zeroH = rewriter.create<mlir::arith::ConstantIndexOp>(loc, 0);
+               mlir::Value isLeaderH;
+               if (info.locality == subop::KernelLocalityLvl::thread) {
+                  isLeaderH = rewriter.create<mlir::arith::ConstantIntOp>(loc, 1, 1);
+               } else if (info.locality == subop::KernelLocalityLvl::warp) {
+                  mlir::Value c32h = rewriter.create<mlir::arith::ConstantIndexOp>(loc, kGpuWarpSize);
+                  mlir::Value laneH = rewriter.create<mlir::arith::RemUIOp>(loc, tidH, c32h);
+                  isLeaderH = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, laneH, zeroH);
+               } else { // thread_block: one heap per block -> only thread 0 appends
+                  isLeaderH = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, tidH, zeroH);
+               }
+               mlir::Value doAppend = rewriter.create<mlir::arith::AndIOp>(loc, isLeaderH, slot.markerSet);
+               rewriter.create<mlir::scf::IfOp>(loc, doAppend, [&](mlir::OpBuilder& b, mlir::Location l) {
+                  b.create<mlir::func::CallOp>(l, heapAppendFn, mlir::ValueRange{refGlobal, slot.statePtr});
+                  b.create<mlir::scf::YieldOp>(l);
+               });
             } else {
                mlir::Value stateSize = kernelLocalStateSize(rewriter, loc, wrappedReturnType, typeConverter);
                mlir::Value nullLocal = rewriter.create<util::InvalidRefOp>(loc, rewriter.getI8PtrType());
@@ -585,6 +631,10 @@ class CreateKernelLocalOpLoweringCPU : public SubOpConversionPattern<subop::Crea
          constructElementType = storageHelper.getStorageType();
       } else if (auto fragType = mlir::dyn_cast<subop::PreAggrHtFragmentType>(wrappedType)) {
          constructElementType = getHtEntryType(fragType, *typeConverter);
+      } else if (auto heapType = mlir::dyn_cast<subop::HeapType>(wrappedType)) {
+         EntryStorageHelper storageHelper(createKernelLocalOp, heapType.getMembers(), heapType.hasLock(), typeConverter);
+         constructElementType = storageHelper.getStorageType();
+         heapMaxElements = heapType.getMaxElements();
       }
 
       KernelLocalLoweringInfo info{locality, wrappedType, constructElementType, heapMaxElements};

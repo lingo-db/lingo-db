@@ -47,6 +47,10 @@ struct DeviceMemoryFuncs {
    // Turns the host copy of a filled table into Arrow columns, which gpuResultTableColumn returns.
    static uint8_t* finishGpuResultTable(uint8_t* table);
    static uint8_t* gpuResultTableColumn(uint8_t* finishedTable, int32_t column);
+
+   // TopK: allocate the empty merge target (a TopKGather) on the device, with room for
+   // `capacity` rows; maxElements is the limit K.
+   static uint8_t* gpuHeapCreateGlobal(uint32_t maxElements, uint32_t typeSize, uint32_t capacity);
    // Toggle cooperative kernel launch (cuLaunchCooperativeKernel) for the next launch(es); used by
    // the work-efficient device sort (grid.sync()). Set 1 before the launch, 0 after.
    static void setCooperativeLaunch(int on);

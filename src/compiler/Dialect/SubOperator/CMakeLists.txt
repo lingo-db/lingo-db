@@ -27,6 +27,7 @@ add_mlir_dialect_library(MLIRSubOperator
         Transforms/ParallelizeGPUPass.cpp
         Transforms/SpecializeGPUPass.cpp
         Transforms/SplitToDevicesPass.cpp
+        Transforms/TagHeapOpsPass.cpp
 
         ADDITIONAL_HEADER_DIRS
         ../../../../include/lingodb/compiler/Dialect/SubOperator

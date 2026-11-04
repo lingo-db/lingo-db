@@ -74,6 +74,8 @@ constexpr size_t gpuResultBuildersHeaderSize = 0;
 constexpr size_t gpuGrowingBufferSize = sizeof(gpuRT::GrowingBuffer);
 constexpr size_t gpuPreAggrFragmentSize = sizeof(gpuRT::PreAggregationHashtableFragment);
 constexpr size_t gpuPreAggrHtSize = sizeof(gpuRT::PreAggregationHashtable);
+constexpr size_t gpuTopKHeapSize = sizeof(gpuRT::TopKHeap);
+constexpr size_t gpuTopKGatherCountOffset = offsetof(gpuRT::TopKGather, count);
 
 // Slot count of the GPU dedup directory: the lowering masks directory positions with it, and the
 // fragment ctor sizes the directory with it.

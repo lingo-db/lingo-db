@@ -141,6 +141,9 @@ class SubOpLoweringStep : public LoweringStep {
       while (std::getline(configList, optPass, ',')) {
          enabledPasses.insert(optPass);
       }
+      if (withGPU) {
+         optSubOpPm.addPass(subop::createTagHeapOpsPass());
+      }
       optSubOpPm.addPass(subop::createFoldColumnsPass());
       optSubOpPm.addPass(subop::createCommonPiplineEliminationPass());
       if (enabledPasses.contains("ReuseLocal"))

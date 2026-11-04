@@ -74,6 +74,11 @@ uint8_t* runtime::DeviceMemoryFuncs::gpuResultTableColumn(uint8_t* finishedTable
    return nullptr;
 }
 
+uint8_t* runtime::DeviceMemoryFuncs::gpuHeapCreateGlobal(uint32_t maxElements, uint32_t typeSize, uint32_t capacity) {
+   assert(false);
+   return nullptr;
+}
+
 void runtime::DeviceMemoryFuncs::setCooperativeLaunch(int on) {}
 
 uint8_t* runtime::DeviceMemoryFuncs::getWorkStealingCounter() { return nullptr; }
