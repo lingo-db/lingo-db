@@ -79,11 +79,27 @@ class SubOpRewriter {
       assert(gpuStepKernel && "GPU kernel func must be valid!");
       return gpuStepKernel;
    }
+   // True once this step's kernel has been finalized (a primary scan already built it). A second
+   // scan in the same step (e.g. a nested scan over an EXISTS-marker simple_state) must NOT build
+   // another kernel -- finalizeGPUKernel would move the single kernelBlock out of the first kernel.
+   bool isKernelFinalized() { return gpuStepKernel != nullptr; }
    auto getGPUKernelBody() {
       assert(kernelBlock && "GPU module must be valid!");
       return kernelBlock;
    }
    auto getGPUModule() { return gpuModule; }
+   // True while lowering a GPU execution step. The tuple-stream consumers of such a step emit into
+   // its kernel, so a pattern shared by both targets picks its device variant with this. A pattern
+   // that is reached on both sides of the kernel boundary within a GPU step (host code in the
+   // wrapper, nested scans) must test emitsDeviceCode() instead.
+   bool inGPUStep() { return static_cast<bool>(gpuModule); }
+   // True iff code created at the current insertion point runs ON THE DEVICE. The kernel body
+   // is a detached block until finalizeGPUKernel, so "not nested in any func::FuncOp" plus a
+   // present gpu.module means kernel code; host code (main, the step wrapper, host callbacks)
+   // is always nested in a func::FuncOp. NOTE: test the INSERTION POINT, not the subop being
+   // rewritten -- consumer subops still sit in the (host-side) execution-step region while
+   // their generated code lands in the kernel.
+   bool emitsDeviceCode();
    auto getGPUStepWrapper() {
       assert(gpuStepWrapper && "GPU wrapper must be valid!");
       return gpuStepWrapper;

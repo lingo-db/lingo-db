@@ -3,6 +3,7 @@
 #include "lingodb/runtime/ArrowColumn.h"
 #include "lingodb/runtime/ArrowTypeDescription.h"
 #include "lingodb/runtime/GPU/CUDA/CudaMemPool.cuh"
+#include "lingodb/runtime/GPU/CUDA/GrowingBuffer.cuh"
 #include "lingodb/runtime/GPU/CUDA/ResultTable.cuh"
 #include "lingodb/runtime/GPU/DeviceRTWrapper.h"
 #include "lingodb/runtime/GPU/PooledDeviceMemoryManager.h"
@@ -17,6 +18,10 @@
 #include <arrow/buffer.h>
 #include <arrow/type.h>
 namespace runtime = lingodb::runtime;
+
+void runtime::DeviceMemoryFuncs::initializeGrowingBufferOnCPU(uint8_t* growingBuffer, int32_t initCapacity, int32_t typeSize) {
+   new (growingBuffer) cudaRT::GrowingBuffer(typeSize, initCapacity);
+}
 
 // cudaRT result tables are GpuResultTables (kGpuRowIndexedResultTable); these are metalRT's.
 void runtime::DeviceMemoryFuncs::initGpuColumnBuilderOnCPU(uint8_t* builderPtr, int32_t typeSize, runtime::VarLen32 typeDescr) {

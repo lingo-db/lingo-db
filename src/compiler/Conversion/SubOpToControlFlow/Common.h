@@ -34,6 +34,7 @@
 #include "lingodb/compiler/runtime/SimpleState.h"
 #include "lingodb/compiler/runtime/ThreadLocal.h"
 #include "lingodb/compiler/runtime/Tracing.h"
+#include "lingodb/runtime/GPU/CUDA/GrowingBuffer.cuh"
 #include "lingodb/runtime/GPU/CUDA/ResultTable.cuh"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"

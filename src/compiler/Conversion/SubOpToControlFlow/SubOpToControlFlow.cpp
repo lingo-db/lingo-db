@@ -34,7 +34,10 @@ PatternList getGPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    PatternRegistrar registrar(patterns, typeConverter, ctxt);
    populateBackendPatternsGPU(registrar);
    populateResultTablePatternsGPU(registrar);
+   populateSimpleStatePatternsGPU(registrar);
+   populateKernelLocalPatternsGPU(registrar);
    populateTablePatternsGPU(registrar);
+   populateBufferPatternsGPU(registrar);
    populateTupleStreamPatternsGPU(registrar);
    return patterns;
 }
@@ -136,7 +139,7 @@ PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    populateResultTablePatternsCPU(registrar);
    populateSimpleStatePatternsCPU(registrar);
    populateStateContextSwitchPatternsCPU(registrar);
-   populateThreadLocalPatternsCPU(registrar);
+   populateKernelLocalPatternsCPU(registrar);
    populateTablePatternsCPU(registrar);
    populateBufferPatternsCPU(registrar);
    populateHashMapPatternsCPU(registrar);
@@ -234,6 +237,10 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
       return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
    });
    typeConverter.addConversion([&](subop::ThreadLocalType t) -> Type {
+      return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
+   });
+   typeConverter.addConversion([&](subop::KernelLocalType t) -> Type {
+      // The persistent kernel-local handle lowers to the i8* device array of per-worker slots.
       return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
    });
    typeConverter.addConversion([&](subop::SegmentTreeViewType t) -> Type {

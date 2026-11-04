@@ -23,6 +23,14 @@ uint8_t* runtime::DeviceMemoryFuncs::getPtrForArray(const uint64_t arraySize) {
    return p;
 }
 
+uint8_t* runtime::DeviceMemoryFuncs::getZeroedPtrForArray(const uint64_t arraySize) {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   assert(executionContext);
+   uint8_t* p = executionContext->getGPUMemManager().getZeroedPtrForArray(arraySize);
+   mgpu_track_query_alloc(p);
+   return p;
+}
+
 void runtime::DeviceMemoryFuncs::freePtrForArray(uint8_t* arrayPtr) {
    auto* executionContext = runtime::getCurrentExecutionContext();
    // std::cout << "[DeviceMemoryFuncs::getPtrForArray()]ExecCTX_ptr = " << (void*) executionContext << " " << arraySize << "\n";
@@ -37,6 +45,11 @@ uint32_t runtime::DeviceMemoryFuncs::getMaxResidentBlocks() {
    return executionContext->getGPUMemManager().getMaxResidentBlocks();
 }
 
+uint32_t runtime::DeviceMemoryFuncs::getSMCount() {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   assert(executionContext);
+   return executionContext->getGPUMemManager().getSMCount();
+}
 uint8_t* runtime::DeviceMemoryFuncs::getThreadStream() {
    auto* executionContext = runtime::getCurrentExecutionContext();
    assert(executionContext);

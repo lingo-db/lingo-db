@@ -49,6 +49,7 @@ namespace gpuRT = cudaRT;
 // No column builders: result tables are GpuResultTables (kGpuRowIndexedResultTable).
 constexpr size_t gpuColumnBuilderSize = 0;
 constexpr size_t gpuResultBuildersHeaderSize = 0;
+constexpr size_t gpuGrowingBufferSize = sizeof(gpuRT::GrowingBuffer);
 // gfx90a / CDNA2 wavefronts are 64 lanes wide; the device runtime treats one
 // hardware wavefront as a "warp", so the compiler-side warp partitioning must
 // agree (worker id = globalId/64, warps-per-block = blockDim/64). NVIDIA warps
@@ -64,6 +65,15 @@ static constexpr int kGpuLaneMaskBits = 64;
 static constexpr bool kGpuRowIndexedResultTable = true;
 constexpr size_t gpuResultTableSize(size_t numColumns) { return gpuRT::GpuResultTable::sizeFor(numColumns); }
 constexpr size_t gpuResultCursorSize = sizeof(gpuRT::GpuResultCursor);
+// Threads per block of the fragment merge (one block per output partition). Not auto-sized: the
+// largest block that fits is slower on large merges (TPC-H q18: 2.0 ms with 1024 threads, 0.9 ms
+// with 256), and above 256 a register-heavy merge (TPC-H q7, q16: the kernel inlines the query's
+// eq/combine) exceeds the 64K per-block register file.
+static constexpr int64_t kGpuFragMergeBlockSize = 256;
+// Threads per block (one block per SM) of a buffer scan that reduces into thread-local states (an
+// ungrouped aggregate). The merge that follows folds one slot per launched thread, and the scan
+// itself is no faster auto-sized: TPC-DS q9 has 15 such scans, 0.065 ms more merge each.
+static constexpr int32_t kGpuReduceScanBlockSize = 256;
 } // namespace lingodb::compiler::subop_to_cf
 #endif
 

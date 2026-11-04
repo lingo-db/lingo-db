@@ -11,9 +11,24 @@ namespace lingodb::compiler::subop_to_cf {
 class DeviceFunctions {
    public:
    explicit DeviceFunctions(SubOpRewriter& rewriter) : rewriter(rewriter) {}
+   mlir::func::FuncOp syncWarp() { return get("syncWarp", {}, {}); }
    mlir::func::FuncOp anySyncAll() { return get("anySyncAll", {i1()}, {i1()}); }
    mlir::func::FuncOp StealBatch() { return get("StealBatch", {ptr()}, {i32()}); }
    mlir::func::FuncOp getRoundedBatchLength() { return get("getRoundedBatchLength", {i32()}, {i32()}); }
+   mlir::func::FuncOp atomicMaxU64() { return get("atomicMaxU64", {ptr(), i64()}, {}); }
+   mlir::func::FuncOp GrowingBufferConstruct() { return get("GrowingBufferConstruct", {ptr(), i32(), i32()}, {}); }
+   mlir::func::FuncOp GrowingBufferInsertWarp() { return get("GrowingBufferInsertWarp", {ptr()}, {ptr()}); }
+   mlir::func::FuncOp GrowingBufferMergeIntoLeft() { return get("GrowingBufferMergeIntoLeft", {ptr(), ptr()}, {}); }
+   mlir::func::FuncOp growingBufferNumChunks() { return get("growingBufferNumChunks", {ptr()}, {i32()}); }
+   mlir::func::FuncOp growingBufferChunkPtr() { return get("growingBufferChunkPtr", {ptr(), i32()}, {ptr()}); }
+   mlir::func::FuncOp growingBufferChunkLen() { return get("growingBufferChunkLen", {ptr(), i32()}, {i32()}); }
+   mlir::func::FuncOp reserveGlobalBufferOnce() { return get("reserveGlobalBufferOnce", {ptr(), i32()}, {}); }
+   mlir::func::FuncOp bufferAppendLockFree() { return get("bufferAppendLockFree", {ptr(), ptr()}, {}); }
+
+   // --- merging kernel-local state into the global state ---
+   mlir::func::FuncOp mergeThreadToGlobal(mlir::Type mergeFnType) { return get("mergeThreadToGlobal", {ptr(), ptr(), ptr(), mergeFnType, i32()}, {}); }
+   mlir::func::FuncOp mergeWarpToGlobal(mlir::Type mergeFnType) { return get("mergeWarpToGlobal", {ptr(), ptr(), ptr(), mergeFnType, i32()}, {}); }
+   mlir::func::FuncOp mergeThreadBlockToGlobal(mlir::Type mergeFnType) { return get("mergeThreadBlockToGlobal", {ptr(), ptr(), ptr(), mergeFnType}, {}); }
 
    // --- result tables ---
    mlir::func::FuncOp lockGpuResultRow() { return get("lockGpuResultRow", {ptr()}, {}); }

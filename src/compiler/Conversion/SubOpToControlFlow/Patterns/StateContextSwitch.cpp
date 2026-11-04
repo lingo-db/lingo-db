@@ -17,6 +17,8 @@ class StateContextSwitchLowering : public SubOpConversionPattern<subop::StateCon
       mlir::Value typeSize;
       if (mlir::isa<subop::SimpleStateType>(op.getType())) {
          typeSize = rewriter.create<util::SizeOfOp>(op->getLoc(), rewriter.getIndexType(), mlir::cast<util::RefType>(typeConverter->convertType(op.getType())).getElementType());
+      } else if (mlir::isa<subop::BufferType>(op.getType())) {
+         typeSize = rewriter.create<mlir::arith::ConstantIndexOp>(op->getLoc(), gpuGrowingBufferSize);
       } else if (auto resultTableType = mlir::dyn_cast<subop::ResultTableType>(op.getType())) {
          auto numCols = resultTableType.getMembers().getMembers().size();
          if (kGpuRowIndexedResultTable) {

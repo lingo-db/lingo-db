@@ -18,6 +18,9 @@ extern "C" void mgpu_untrack_query_alloc(void*) {} // NOLINT(readability-identif
 #endif
 
 #if GPU_ENABLED != 1
+void runtime::DeviceMemoryFuncs::initializeGrowingBufferOnCPU(uint8_t* growingBuffer, int32_t initCapacity, int32_t typeSize) {
+   assert(false);
+}
 
 void runtime::DeviceMemoryFuncs::initGpuColumnBuilderOnCPU(uint8_t* builder, int32_t typeSize, runtime::VarLen32 typeDescr) {
    assert(false);

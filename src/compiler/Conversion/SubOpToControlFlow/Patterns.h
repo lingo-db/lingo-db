@@ -82,12 +82,15 @@ bool feedsResultTableOneToOne(mlir::Value stream);
 void populateResultTablePatternsCPU(PatternRegistrar& patterns);
 void populateResultTablePatternsGPU(PatternRegistrar& patterns);
 void populateSimpleStatePatternsCPU(PatternRegistrar& patterns);
+void populateSimpleStatePatternsGPU(PatternRegistrar& patterns);
 // Patterns/StateContextSwitch.cpp. State moves are host code, so there is no GPU list.
 void populateStateContextSwitchPatternsCPU(PatternRegistrar& patterns);
-void populateThreadLocalPatternsCPU(PatternRegistrar& patterns);
+void populateKernelLocalPatternsCPU(PatternRegistrar& patterns);
+void populateKernelLocalPatternsGPU(PatternRegistrar& patterns);
 void populateTablePatternsCPU(PatternRegistrar& patterns);
 void populateTablePatternsGPU(PatternRegistrar& patterns);
 void populateBufferPatternsCPU(PatternRegistrar& patterns);
+void populateBufferPatternsGPU(PatternRegistrar& patterns);
 void populateHashMapPatternsCPU(PatternRegistrar& patterns);
 void populateHashMultiMapPatternsCPU(PatternRegistrar& patterns);
 void populateExternalHashIndexPatternsCPU(PatternRegistrar& patterns);
@@ -106,6 +109,35 @@ void populateTupleStreamPatternsGPU(PatternRegistrar& patterns);
 // generic GPU pattern for that op. Defined by a plugged-in GPU backend (one of its
 // LINGODB_GPU_BACKEND_LOWERING_SOURCES); empty for the cudaRT runtime (SubOpToControlFlow.cpp).
 void populateBackendPatternsGPU(PatternRegistrar& patterns);
+
+// Persistent GPU kernel-local state: one slot per worker in an i8* slot array.
+struct KernelLocalSlot {
+   mlir::Value statePtr; // i8 ref to this worker's state (slotBase + marker bytes)
+   // i1, constant true: untouched slots hold the merge identity, so the merge folds every slot.
+   mlir::Value markerSet;
+};
+// What to do to a slot when resolving it inside a kernel:
+//  - None: just compute the pointer (the merge kernel).
+//  - Construct: at the entry of a consuming kernel (SubOpRewriter::loadStepRequirements): record the
+//    live worker count, construct the slot on first touch (gated by its marker) and rebind a
+//    fragment's block-shared dedup cache. There is no separate init kernel.
+enum class KLInitMode { None,
+                        Construct };
+// Initial capacity of a buffer whose create carries no `initial_capacity`.
+static constexpr int64_t kDefaultBufferCapacity = 1024;
+static constexpr int64_t kKernelLocalMarkerBytes = 8; // per-slot marker, keeps the state 8-aligned
+// Per-state header at the very start of the slot array: an i64 "live worker count" the scan records
+// (the number of slots it populated, a contiguous prefix) so the merge can early-exit the dead tail.
+static constexpr int64_t kKernelLocalHeaderBytes = 8;
+// Buffer merge reserves liveCount * this many chunk-descriptor slots in the global buffer (so the
+// lock-free append never grows). Each worker's buffer holds ~1 chunk for typical inputs; this bound
+// covers ~32k rows/worker, far beyond any realistic per-worker fill.
+static constexpr int64_t kReserveChunksPerWorker = 16;
+// Slots past the maximum worker count at the end of the slot array. The merge kernel folds slots
+// in chunks of up to one maximum block, and the last chunk may run past the live slots; the
+// padding keeps it in bounds and holds the merge identity (zeroed).
+static constexpr int64_t kKernelLocalPadSlots = kGpuMaxBlockSize;
+KernelLocalSlot resolveKernelLocalSlot(SubOpRewriter& rewriter, mlir::Value arrayI8Ref, subop::KernelLocalType klType, const KernelLocalLoweringInfo& info, mlir::TypeConverter* tc, mlir::Location loc, KLInitMode mode, mlir::Value explicitWorkerId = {}); // Patterns/KernelLocal.cpp
 
 void implementBufferIteration(bool parallel, mlir::Value bufferIterator, mlir::Type entryType, mlir::Location loc, SubOpRewriter& rewriter, mlir::TypeConverter& typeConverter, mlir::Operation* op, std::function<void(SubOpRewriter& rewriter, mlir::Value)> fn); // Patterns/Buffer.cpp
 void implementAtomicReduce(subop::ReduceOp reduceOp, SubOpRewriter& rewriter, mlir::Value valueRef, ColumnMapping& mapping); // Patterns/Reduce.cpp

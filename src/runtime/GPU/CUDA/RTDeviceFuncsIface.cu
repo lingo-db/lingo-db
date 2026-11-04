@@ -4,11 +4,16 @@
 // WindowFuncs.cu.
 #include "lingodb/runtime/GPU/CUDA/Locking.cuh"
 #include "lingodb/runtime/GPU/CUDA/DeviceHeap.cuh"
+#include "lingodb/runtime/GPU/CUDA/GrowingBuffer.cuh"
 #include "lingodb/runtime/GPU/CUDA/BumpAllocator.h"
 #include "lingodb/runtime/GPU/CUDA/CudaUtils.cuh"
+#include "lingodb/runtime/GPU/CUDA/helpers.cuh"
+
+namespace {
 __device__ int largestPow2AtMost(int value) {
    return value <= 0 ? 0 : 1 << (31 - __clz(value));
 }
+} // namespace
 
 extern "C" {
 
@@ -94,6 +99,142 @@ __device__ LINGODB_DEVICE_RT_KEEP int32_t _mlir_ciface_warpAnyPending(int32_t pe
 __device__ LINGODB_DEVICE_RT_KEEP int32_t _mlir_ciface_warpGroupActive(int64_t mask, int32_t pending) {
    const unsigned long long group = static_cast<unsigned long long>(mask) & LINGODB_ACTIVE_BALLOT(pending);
    return group != 0ull && static_cast<int32_t>(threadIdx.x % warpSize) == __ffsll(group) - 1;
+}
+
+// --- Bloom filters ---
+
+// The table of helpers.cuh, for the tag checks of the generated lookups.
+__device__ LINGODB_DEVICE_RT_KEEP uint16_t* _mlir_ciface_getBloomMasksPtr(uint8_t* /*ptr*/) {
+   return bloomMasks;
+}
+
+// --- Merging kernel-local states into the global state ---
+// Thread -> warp -> block -> global. `typeSize` is the stride of the kernel-local slots.
+
+typedef void (*MergeFn)(void*, void*);
+__device__ LINGODB_DEVICE_RT_KEEP LINGODB_DEVICE_RT_NOINLINE void _mlir_ciface_mergeThreadToWarp(uint8_t* myThreadLocalState, MergeFn mergeFn, const uint32_t /*typeSize*/) {
+   const int warpLaneIdx = threadIdx.x % warpSize;
+   __syncwarp();
+   for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+      uint8_t* otherInstance = _mlir_ciface_shfl_down_sync(myThreadLocalState, offset);
+      if (warpLaneIdx < offset && myThreadLocalState && otherInstance) {
+         mergeFn(myThreadLocalState, otherInstance);
+      }
+   }
+   __syncwarp();
+}
+
+// Merges the warps' states (`multiplier` slots apart) into warp 0's, by its lane 0. The warps
+// beyond the largest power of two are folded in first, then a tree merge.
+__device__ LINGODB_DEVICE_RT_NOINLINE void mergeWarpLocal(uint8_t* myWarpLocalState, MergeFn mergeFn, const int multiplier, const uint32_t typeSize) {
+   const int numWarps = blockDim.x / warpSize;
+   const int warpIdxLocal = threadIdx.x / warpSize;
+   const int warpLaneIdx = threadIdx.x % warpSize;
+   const int pow2 = largestPow2AtMost(numWarps);
+   __syncthreads();
+   for (int offset = numWarps - 1; offset >= pow2; offset--) {
+      if (warpLaneIdx == 0 && warpIdxLocal == 0) {
+         mergeFn(myWarpLocalState, &myWarpLocalState[offset * multiplier * typeSize]);
+      }
+   }
+   __syncthreads();
+   for (int offset = pow2 / 2; offset > 0; offset /= 2) {
+      if (warpLaneIdx == 0 && warpIdxLocal < offset) {
+         mergeFn(myWarpLocalState, &myWarpLocalState[offset * multiplier * typeSize]);
+      }
+      __syncthreads();
+   }
+}
+
+__device__ LINGODB_DEVICE_RT_KEEP LINGODB_DEVICE_RT_NOINLINE void _mlir_ciface_mergeWarpFromThreadLevelToThreadBlock(uint8_t* myWarpLocalState, MergeFn mergeFn, const uint32_t typeSize) {
+   mergeWarpLocal(myWarpLocalState, mergeFn, warpSize, typeSize);
+}
+
+__device__ LINGODB_DEVICE_RT_KEEP LINGODB_DEVICE_RT_NOINLINE void _mlir_ciface_mergeWarpToThreadBlock(uint8_t* myWarpLocalState, MergeFn mergeFn, const uint32_t typeSize) {
+   mergeWarpLocal(myWarpLocalState, mergeFn, 1, typeSize);
+}
+
+// Thread 0 merges the block's state under `lock`. Without a lock (pre-aggregation fragments) the
+// merge is block-collective (PreAggregationHashtableFragment::append) and every thread calls it.
+__device__ LINGODB_DEVICE_RT_KEEP LINGODB_DEVICE_RT_NOINLINE void _mlir_ciface_mergeThreadBlockToGlobal(uint8_t* globalState, uint8_t* myThreadBlockLocalState, int* lock, MergeFn mergeFn) {
+   __syncthreads();
+   if (!lock) {
+      mergeFn(globalState, myThreadBlockLocalState);
+      return;
+   }
+   if (threadIdx.x == 0) {
+      _mlir_ciface_acquireLock(lock);
+      mergeFn(globalState, myThreadBlockLocalState);
+      _mlir_ciface_relLock(lock);
+   }
+}
+
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_mergeThreadToGlobal(uint8_t* globalState, uint8_t* myLocalState, int* lock, MergeFn mergeFn, const uint32_t typeSize) {
+   _mlir_ciface_mergeThreadToWarp(myLocalState, mergeFn, typeSize);
+   _mlir_ciface_mergeWarpFromThreadLevelToThreadBlock(myLocalState, mergeFn, typeSize);
+   _mlir_ciface_mergeThreadBlockToGlobal(globalState, myLocalState, lock, mergeFn);
+}
+
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_mergeWarpToGlobal(uint8_t* globalState, uint8_t* myLocalState, int* lock, MergeFn mergeFn, const uint32_t typeSize) {
+   _mlir_ciface_mergeWarpToThreadBlock(myLocalState, mergeFn, typeSize);
+   _mlir_ciface_mergeThreadBlockToGlobal(globalState, myLocalState, lock, mergeFn);
+}
+
+// Buffers merge without the tree and the lock. reserveGlobalBufferOnce: one block allocates the
+// global chunk-descriptor array for every source worker's chunks, the others wait until it is
+// ready; the FlexibleBuffer's lock word is the guard (0 fresh, 1 allocating, 2 ready).
+// bufferAppendLockFree: one lane per source warp appends its chunk descriptors.
+__device__ LINGODB_DEVICE_RT_KEEP LINGODB_DEVICE_RT_NOINLINE void _mlir_ciface_reserveGlobalBufferOnce(cudaRT::GrowingBuffer* global, int32_t reserveCount) {
+   int* guard = global->getValuesPtr()->getLock();
+   if (threadIdx.x == 0) {
+      if (atomicCAS(guard, 0, 1) == 0) {
+         global->getValuesPtr()->reserveChunks(reserveCount);
+         __threadfence();
+         atomicExch(guard, 2);
+      } else {
+         while (atomicAdd(guard, 0) != 2) {
+         }
+         __threadfence();
+      }
+   }
+   __syncthreads();
+}
+
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_bufferAppendLockFree(cudaRT::GrowingBuffer* global, cudaRT::GrowingBuffer* local) {
+   if ((threadIdx.x % warpSize) == 0) {
+      global->getValuesPtr()->appendChunksLockFree(local->getValuesPtr());
+   }
+}
+
+// The number of kernel-local slots a scan populated (a prefix), so that the merge kernel skips the
+// rest; the maximum over the kernels that write them.
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_atomicMaxU64(unsigned long long* ptr, unsigned long long val) {
+   atomicMax(ptr, val);
+}
+
+// --- Growing buffers ---
+
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_GrowingBufferConstruct(cudaRT::GrowingBuffer* growingBuffer, int32_t initCapacity, int32_t typeSize) {
+   new (growingBuffer) cudaRT::GrowingBuffer(typeSize, initCapacity);
+}
+
+__device__ LINGODB_DEVICE_RT_KEEP uint8_t* _mlir_ciface_GrowingBufferInsertWarp(cudaRT::GrowingBuffer* growingBuffer) {
+   return growingBuffer->insertWarpOpportunistic();
+}
+
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_GrowingBufferMergeIntoLeft(cudaRT::GrowingBuffer* lhs, cudaRT::GrowingBuffer* rhs) {
+   lhs->merge(rhs);
+}
+
+// A buffer scan: each block takes chunks by work stealing and strides over their rows.
+__device__ LINGODB_DEVICE_RT_KEEP int32_t _mlir_ciface_growingBufferNumChunks(uint8_t* bufPtr) {
+   return reinterpret_cast<cudaRT::GrowingBuffer*>(bufPtr)->getValuesPtr()->getChunks().size();
+}
+__device__ LINGODB_DEVICE_RT_KEEP uint8_t* _mlir_ciface_growingBufferChunkPtr(uint8_t* bufPtr, int32_t chunkIdx) {
+   return reinterpret_cast<cudaRT::GrowingBuffer*>(bufPtr)->getValuesPtr()->getChunks()[chunkIdx].ptr;
+}
+__device__ LINGODB_DEVICE_RT_KEEP int32_t _mlir_ciface_growingBufferChunkLen(uint8_t* bufPtr, int32_t chunkIdx) {
+   return reinterpret_cast<cudaRT::GrowingBuffer*>(bufPtr)->getValuesPtr()->getChunks()[chunkIdx].numElements;
 }
 
 // --- Table scans ---

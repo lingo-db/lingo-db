@@ -49,6 +49,18 @@ void SubOpRewriter::launchGPUKernelAndWait(mlir::Location loc, mlir::gpu::GPUFun
    rt::DumpRuntime::kernelTimer(*this, loc)({name, stop});
 }
 
+bool SubOpRewriter::emitsDeviceCode() {
+   if (!gpuModule) return false;
+   mlir::Block* b = builder.getInsertionBlock();
+   mlir::Operation* op = b ? b->getParentOp() : nullptr;
+   while (op) {
+      if (mlir::isa<mlir::func::FuncOp>(op)) return false;
+      if (mlir::isa<mlir::gpu::GPUFuncOp, mlir::gpu::GPUModuleOp>(op)) return true;
+      op = op->getParentOp();
+   }
+   return true; // detached chain rooted at the (future) kernel body
+}
+
 mlir::func::FuncOp SubOpRewriter::getOrCreatePrivateDeviceFunc(mlir::gpu::GPUModuleOp gpuModule, llvm::StringRef name, mlir::FunctionType type) {
    if (auto existing = gpuModule.lookupSymbol<mlir::func::FuncOp>(name)) {
       if (existing.getFunctionType() != type) {
@@ -178,8 +190,16 @@ SubOpRewriter::Guard SubOpRewriter::loadStepRequirements(mlir::Value contextPtr,
       mlir::Value input = outerMapping.lookup(param);
       mlir::Value value = create<util::LoadElementOp>(builder.getUnknownLoc(), input.getType(), contextPtr, offset++);
       if (mlir::cast<mlir::BoolAttr>(isThreadLocal).getValue()) {
-         value = rt::ThreadLocal::getLocal(builder, builder.getUnknownLoc())({value})[0];
-         value = create<util::GenericMemrefCastOp>(builder.getUnknownLoc(), typeConverter->convertType(arg.getType()), value);
+         if (auto klType = mlir::dyn_cast<subop::KernelLocalType>(param.getType())) {
+            // GPU persistent kernel-local: resolve this worker's slot and lazily construct it on
+            // first touch (marker-gated). Replaces the dedicated ahead-of-time init kernel.
+            assert(queryState.kernelLocalInfos.count(param) && "kernel-local handle not lowered before use");
+            auto slot = resolveKernelLocalSlot(*this, value, klType, queryState.kernelLocalInfos[param], typeConverter, loc, KLInitMode::Construct);
+            value = create<util::GenericMemrefCastOp>(loc, typeConverter->convertType(arg.getType()), slot.statePtr);
+         } else {
+            value = rt::ThreadLocal::getLocal(builder, loc)({value})[0];
+            value = create<util::GenericMemrefCastOp>(loc, typeConverter->convertType(arg.getType()), value);
+         }
       }
       map(arg, value);
    }

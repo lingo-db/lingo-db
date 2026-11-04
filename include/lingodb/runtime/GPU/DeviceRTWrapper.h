@@ -9,16 +9,19 @@
 namespace lingodb::runtime {
 struct DeviceMemoryFuncs {
    static uint8_t* getPtrForArray(const uint64_t arraySize);
+   static uint8_t* getZeroedPtrForArray(const uint64_t arraySize);
    static void freePtrForArray(uint8_t* arrayPtr);
    // Device-fixed cap on resident blocks; persistent local-state slot arrays are
    // sized for this (x 1 per block, x warps per block, or x 1024 threads, by locality). See DeviceMemoryManager.
    static uint32_t getMaxResidentBlocks();
    // SM count = the fixed grid size used for parallel scan + merge kernels.
+   static uint32_t getSMCount();
    static void syncStream(uint8_t* streamPtr);
 
    static uint8_t* getThreadStream();
    static void threadSendToGPUSync(uint8_t* hostPtr, uint8_t* devicePtr, size_t numBytes);
    static void threadCopyFromGPUSync(uint8_t* hostPtr, uint8_t* devicePtr, size_t numBytes);
+   static void initializeGrowingBufferOnCPU(uint8_t* growingBuffer, int32_t capacity, int32_t typeSize);
    static void initGpuColumnBuilderOnCPU(uint8_t* builder, int32_t typeSize, VarLen32 typeDescr);
    static void createGpuResultBuilders(uint8_t* table, int32_t numColumns);
    static uint8_t* finishGpuResultBuilders(uint8_t* table, int32_t column);
