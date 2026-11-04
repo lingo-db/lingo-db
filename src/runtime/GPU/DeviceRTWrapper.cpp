@@ -56,6 +56,7 @@ uint32_t runtime::DeviceMemoryFuncs::getSMCount() {
    assert(executionContext);
    return executionContext->getGPUMemManager().getSMCount();
 }
+
 uint8_t* runtime::DeviceMemoryFuncs::getThreadStream() {
    auto* executionContext = runtime::getCurrentExecutionContext();
    assert(executionContext);

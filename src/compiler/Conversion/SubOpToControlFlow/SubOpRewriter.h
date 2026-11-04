@@ -102,10 +102,11 @@ class SubOpRewriter {
       llvm::DenseMap<mlir::Type, mlir::Block*> keyEq;
    } oaProbe;
 
-   // Kernel-local arrays of this step: CreateKernelLocalOpLoweringGPU (writer,
-   // Patterns/KernelLocal.cpp) allocates each array in the step wrapper and frees it at the
-   // wrapper's end; every scan that launches the step's kernel (readers) passes the arrays as the
-   // leading kernel arguments and inserts the launch before the first free.
+   // Kernel-local arrays of this step (empty in current plans, see CreateKernelLocalOpLoweringGPU):
+   // CreateKernelLocalOpLoweringGPU (writer, Patterns/KernelLocal.cpp) allocates each array in the
+   // step wrapper and frees it at the wrapper's end; every scan that launches the step's kernel
+   // (readers) passes the arrays as the leading kernel arguments and inserts the launch before the
+   // first free.
    struct StepKernelLocals {
       std::vector<mlir::Value> deviceArrays; // leading kernel launch arguments, in order
       mlir::Operation* firstFreeInWrapper = nullptr; // launch insertion point
@@ -241,6 +242,10 @@ class SubOpRewriter {
    // blockDimX, stream), all dims i32 and -1 for auto-sized. `cooperative` switches the cooperative
    // launch (a kernel that synchronizes the grid) on around the call.
    void callGPUStepWrapper(mlir::Location loc, mlir::Value context, mlir::Value gridDimX, mlir::Value blockDimX, mlir::Value stream, bool cooperative = false);
+   // Host code: the i32 at the device address `devicePtr` (an i8 ref), copied back synchronously.
+   mlir::Value readI32FromDevice(mlir::Location loc, mlir::Value devicePtr);
+   // Switches the runtime's cooperative launch on or off for the launches that follow on this thread.
+   void setCooperativeLaunch(mlir::Location loc, bool on);
    void cleanup();
    class Guard {
       SubOpRewriter& rewriter;

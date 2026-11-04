@@ -165,6 +165,11 @@ uint8_t* runtime::DeviceMemoryFuncs::finishGpuResultTable(uint8_t* tablePtr) {
 uint8_t* runtime::DeviceMemoryFuncs::gpuResultTableColumn(uint8_t* finishedTable, int32_t column) {
    return reinterpret_cast<uint8_t*>(reinterpret_cast<FinishedGpuResultTable*>(finishedTable)->columns[column]);
 }
+
+// Toggle cooperative kernel launch (defined in vendored/{Cuda,Hip}RuntimeWrappers.cpp) for the work-
+// efficient device sort, which uses grid.sync() and so must be launched with cuLaunchCooperativeKernel.
+extern "C" void mgpu_set_cooperative(int on);
+void runtime::DeviceMemoryFuncs::setCooperativeLaunch(int on) { mgpu_set_cooperative(on); }
 // StealBatch uses cudaRT's own counter (globalBatchId, RTDeviceFuncsIface.cu).
 uint8_t* runtime::DeviceMemoryFuncs::getWorkStealingCounter() { return nullptr; }
 

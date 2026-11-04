@@ -1,4 +1,5 @@
 // Heaps (TopK): create, materialize, scan and merge.
+#include "../GpuRowSort.h"
 #include "../Patterns.h"
 
 using namespace mlir;

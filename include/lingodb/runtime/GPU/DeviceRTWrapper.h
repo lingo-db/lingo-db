@@ -47,6 +47,9 @@ struct DeviceMemoryFuncs {
    // Turns the host copy of a filled table into Arrow columns, which gpuResultTableColumn returns.
    static uint8_t* finishGpuResultTable(uint8_t* table);
    static uint8_t* gpuResultTableColumn(uint8_t* finishedTable, int32_t column);
+   // Toggle cooperative kernel launch (cuLaunchCooperativeKernel) for the next launch(es); used by
+   // the work-efficient device sort (grid.sync()). Set 1 before the launch, 0 after.
+   static void setCooperativeLaunch(int on);
    // The counter of a work-stealing kernel launch (the kernel's StealBatch calls take it): a
    // zeroed device word for this launch, or null if the runtime keeps its own counter (cudaRT: a
    // device global reset by its launch paths, so no allocation here).

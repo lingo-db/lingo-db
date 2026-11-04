@@ -25,6 +25,7 @@ set(CUDA_DEVICE_RT
         LazyJoinHashtable.cu
         PreAggregationHashTable.cu
         RTDeviceFuncsIface.cu
+        Sort.cu
         StringFuncs.cu
         DateFuncs.cu
         MathFuncs.cu

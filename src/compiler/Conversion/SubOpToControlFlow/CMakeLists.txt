@@ -3,6 +3,7 @@
 add_mlir_conversion_library(MLIRSubOpToControlFlow
         SubOpToControlFlow.cpp
         SubOpRewriter.cpp
+        GpuRowSort.cpp
         Patterns/ResultTable.cpp
         Patterns/SimpleState.cpp
         Patterns/StateContextSwitch.cpp

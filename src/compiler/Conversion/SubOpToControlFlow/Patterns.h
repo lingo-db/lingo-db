@@ -100,6 +100,7 @@ void populateHashMultiMapPatternsGPU(PatternRegistrar& patterns);
 void populateExternalHashIndexPatternsCPU(PatternRegistrar& patterns);
 void populateExternalHashIndexPatternsGPU(PatternRegistrar& patterns);
 void populateSortedViewPatternsCPU(PatternRegistrar& patterns);
+void populateSortedViewPatternsGPU(PatternRegistrar& patterns);
 void populateViewsPatternsCPU(PatternRegistrar& patterns);
 void populateViewsPatternsGPU(PatternRegistrar& patterns);
 void populateContinuousViewPatternsCPU(PatternRegistrar& patterns);

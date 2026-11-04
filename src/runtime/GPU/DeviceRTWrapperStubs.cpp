@@ -74,5 +74,7 @@ uint8_t* runtime::DeviceMemoryFuncs::gpuResultTableColumn(uint8_t* finishedTable
    return nullptr;
 }
 
+void runtime::DeviceMemoryFuncs::setCooperativeLaunch(int on) {}
+
 uint8_t* runtime::DeviceMemoryFuncs::getWorkStealingCounter() { return nullptr; }
 #endif

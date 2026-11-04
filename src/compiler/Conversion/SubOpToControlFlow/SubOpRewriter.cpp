@@ -37,7 +37,21 @@ void SubOpRewriter::atGPUStepLaunch(mlir::Location loc, const std::function<void
    fn(launch);
 }
 
+mlir::Value SubOpRewriter::readI32FromDevice(mlir::Location loc, mlir::Value devicePtr) {
+   auto hostType = util::RefType::get(getContext(), mlir::TupleType::get(getContext(), {getI32Type()}));
+   mlir::Value onHost = create<util::AllocaOp>(loc, hostType, mlir::Value());
+   mlir::Value onHostI8 = create<util::GenericMemrefCastOp>(loc, getI8PtrType(), onHost);
+   mlir::Value numBytes = create<mlir::arith::ConstantIndexOp>(loc, sizeof(int32_t));
+   rt::DeviceMemoryFuncs::threadCopyFromGPUSync(*this, loc)({onHostI8, devicePtr, numBytes});
+   return create<util::LoadElementOp>(loc, getI32Type(), onHost, 0);
+}
+
+void SubOpRewriter::setCooperativeLaunch(mlir::Location loc, bool on) {
+   rt::DeviceMemoryFuncs::setCooperativeLaunch(*this, loc)({create<mlir::arith::ConstantIntOp>(loc, on, 32)});
+}
+
 void SubOpRewriter::launchGPUKernelAndWait(mlir::Location loc, mlir::gpu::GPUFuncOp kernel, llvm::StringRef timerName, mlir::gpu::KernelDim3 grid, mlir::gpu::KernelDim3 block, int32_t dynamicSharedMemBytes, mlir::ValueRange args, mlir::Value stream, bool cooperative) {
+   if (cooperative) setCooperativeLaunch(loc, true);
    mlir::Value dynamicSharedMem = create<mlir::arith::ConstantIntOp>(loc, dynamicSharedMemBytes, 32);
    mlir::Value name = create<util::CreateConstVarLen>(loc, util::VarLen32Type::get(getContext()), timerName);
    mlir::Value start = create<mlir::arith::ConstantIntOp>(loc, 1, 1);
@@ -47,6 +61,7 @@ void SubOpRewriter::launchGPUKernelAndWait(mlir::Location loc, mlir::gpu::GPUFun
    done = create<mlir::UnrealizedConversionCastOp>(loc, getI8PtrType(), done).getResult(0);
    rt::DeviceMemoryFuncs::syncStream(*this, loc)({done});
    rt::DumpRuntime::kernelTimer(*this, loc)({name, stop});
+   if (cooperative) setCooperativeLaunch(loc, false);
 }
 
 bool SubOpRewriter::emitsDeviceCode() {
@@ -162,7 +177,9 @@ mlir::Value SubOpRewriter::storeGPUStepContext(mlir::Location loc, llvm::ArrayRe
 void SubOpRewriter::callGPUStepWrapper(mlir::Location loc, mlir::Value context, mlir::Value gridDimX, mlir::Value blockDimX, mlir::Value stream, bool cooperative) {
    mlir::Value noBatches = create<util::InvalidRefOp>(loc, getI8PtrType());
    mlir::Value zeroBatches = create<mlir::arith::ConstantIntOp>(loc, 0, 32);
+   if (cooperative) setCooperativeLaunch(loc, true);
    create<mlir::func::CallOp>(loc, getGPUStepWrapper(), mlir::ValueRange{noBatches, zeroBatches, context, gridDimX, blockDimX, stream});
+   if (cooperative) setCooperativeLaunch(loc, false);
 }
 
 void SubOpRewriter::cleanup() {

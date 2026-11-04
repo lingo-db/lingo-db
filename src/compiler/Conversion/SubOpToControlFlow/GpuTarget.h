@@ -92,12 +92,19 @@ static constexpr int kGpuWarpSize = 64;
 #endif
 // Width of the lane masks the warp primitives take and return (cudaRT: 64 bits on both vendors).
 static constexpr int kGpuLaneMaskBits = 64;
+// Result tables are GpuResultTables, written by row index, so there are no per-warp builders.
+static constexpr bool kGpuParallelMaterialize = false;
+static constexpr int64_t kGpuMinRowsPerResultBuilder = 0;
 static constexpr bool kGpuRowIndexedResultTable = true;
 constexpr size_t gpuResultTableSize(size_t numColumns) { return gpuRT::GpuResultTable::sizeFor(numColumns); }
 constexpr size_t gpuResultCursorSize = sizeof(gpuRT::GpuResultCursor);
 // The *_sync warp intrinsics name a lane mask that a diverged warp does not meet and hang (TPC-DS
 // q51), so warp collectives stay out of divergent contexts such as a nested-map body.
 static constexpr bool kGpuWarpCollectivesDivergenceSafe = false;
+// The cooperative sorts run in one kernel with grid.sync() between their phases.
+static constexpr bool kGpuGridSync = true;
+// The sort's kSortTileBytes (CUDA/Sort.cu).
+static constexpr int32_t kGpuSortTileBytes = 32768;
 // Threads per block of the fragment merge (one block per output partition). Not auto-sized: the
 // largest block that fits is slower on large merges (TPC-H q18: 2.0 ms with 1024 threads, 0.9 ms
 // with 256), and above 256 a register-heavy merge (TPC-H q7, q16: the kernel inlines the query's
@@ -115,5 +122,12 @@ namespace lingodb::compiler::subop_to_cf {
 static constexpr int kGpuMaxBlockSize = 1024;
 // Wavefronts in a maximum block.
 static constexpr int kGpuWarpsPerBlock = kGpuMaxBlockSize / kGpuWarpSize; // 32, or 16 on CDNA
+// Parallel order-preserving sorted-view materialize into per-warp builders (default on;
+// LINGODB_PARALLEL_MATERIALIZE=0 falls back to one warp).
+inline bool parallelMaterialize() {
+   if constexpr (!kGpuParallelMaterialize) return false;
+   const char* e = getenv("LINGODB_PARALLEL_MATERIALIZE");
+   return !e || e[0] != '0';
+}
 
 } // namespace lingodb::compiler::subop_to_cf

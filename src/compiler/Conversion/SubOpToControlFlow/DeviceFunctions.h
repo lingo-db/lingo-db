@@ -91,6 +91,12 @@ class DeviceFunctions {
    mlir::func::FuncOp mergeWarpToGlobal(mlir::Type mergeFnType) { return get("mergeWarpToGlobal", {ptr(), ptr(), ptr(), mergeFnType, i32()}, {}); }
    mlir::func::FuncOp mergeThreadBlockToGlobal(mlir::Type mergeFnType) { return get("mergeThreadBlockToGlobal", {ptr(), ptr(), ptr(), mergeFnType}, {}); }
 
+   // --- sorting and window frames ---
+   mlir::func::FuncOp sortGrowingBufferCoop(mlir::Type cmpFnType) { return get("sortGrowingBufferCoop", {ptr(), cmpFnType, ptr(), ptr()}, {}); }
+   mlir::func::FuncOp sortFlattenSegments() { return get("sortFlattenSegments", {ptr(), ptr()}, {}); }
+   mlir::func::FuncOp sortTiles(mlir::Type cmpFnType) { return get("sortTiles", {ptr(), i32(), i32(), cmpFnType}, {}); }
+   mlir::func::FuncOp sortMergeRows(mlir::Type cmpFnType) { return get("sortMergeRows", {ptr(), ptr(), i32(), i32(), i32(), cmpFnType}, {}); }
+
    // --- result tables ---
    mlir::func::FuncOp lockGpuResultRow() { return get("lockGpuResultRow", {ptr()}, {}); }
    mlir::func::FuncOp unlockGpuResultRow() { return get("unlockGpuResultRow", {ptr()}, {}); }
