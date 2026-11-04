@@ -35,5 +35,8 @@ class ExecutionBackend {
    virtual ~ExecutionBackend() {}
 };
 void visitBareFunctions(const std::function<void(std::string, void*)>& fn);
+// The execution backend of the GPU backend in this build (GPU execution mode). Each GPU backend
+// defines it (CUDA/HIP: LLVMBackends.cpp); the CPU-only build gets a null backend.
+std::unique_ptr<ExecutionBackend> createGPUBackend();
 } // namespace lingodb::execution
 #endif //LINGODB_EXECUTION_BACKEND_H

@@ -1,4 +1,4 @@
-set(EXECUTION_FILES ResultProcessor.cpp Frontend.cpp LLVMBackends.cpp Execution.cpp BackendPasses.cpp CEmitter.cpp CBackend.cpp BareFunctions.cpp Instrumentation.cpp DecomposeTuplePass.cpp)
+set(EXECUTION_FILES ResultProcessor.cpp Frontend.cpp LLVMBackends.cpp Execution.cpp BackendPasses.cpp CEmitter.cpp CBackend.cpp BareFunctions.cpp Instrumentation.cpp DecomposeTuplePass.cpp GpuPrecompilePtxPass.cpp GpuModuleToBinaryParallelPass.cpp)
 if (LINGODB_GPU_BACKEND_PLUGGED)
     list(APPEND EXECUTION_FILES ${LINGODB_GPU_BACKEND_EXECUTION_SOURCES})
 endif ()

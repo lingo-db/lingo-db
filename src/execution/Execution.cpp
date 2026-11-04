@@ -423,6 +423,8 @@ std::unique_ptr<QueryExecutionConfig> createQueryExecutionConfig(execution::Exec
    } else {
       config->frontend = createMLIRFrontend();
    }
+   // In GPU mode the steps that stay on the host run sequentially.
+   config->parallel = !(GPU_ENABLED && runMode == ExecutionMode::GPU);
    config->queryOptimizer = std::make_unique<DefaultQueryOptimizer>();
    config->loweringSteps.emplace_back(std::make_unique<RelAlgLoweringStep>());
    config->loweringSteps.emplace_back(std::make_unique<SubOpLoweringStep>());
@@ -443,7 +445,7 @@ std::unique_ptr<QueryExecutionConfig> createQueryExecutionConfig(execution::Exec
       config->executionBackend = createLLVMProfilingBackend();
    } else if (runMode == ExecutionMode::GPU) {
 #if GPU_ENABLED == 1
-      config->executionBackend = createGPULLVMBackend();
+      config->executionBackend = createGPUBackend();
 #endif
    } else if (runMode == ExecutionMode::BASELINE || runMode == ExecutionMode::BASELINE_SPEED) {
 #if BASELINE_ENABLED == 1
