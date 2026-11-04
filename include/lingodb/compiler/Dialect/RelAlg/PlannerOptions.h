@@ -1,0 +1,13 @@
+#ifndef LINGODB_COMPILER_DIALECT_RELALG_PLANNEROPTIONS_H
+#define LINGODB_COMPILER_DIALECT_RELALG_PLANNEROPTIONS_H
+
+namespace lingodb::compiler::dialect::relalg {
+// What the planner produces for the backend that runs the query. The defaults are the plans of the
+// CPU backends; the execution config sets the options (execution::createQueryExecutionConfig).
+struct PlannerOptions {
+   // A GroupJoin computes its any/min/max aggregates over a build-side column on the build side,
+   // from the one build row of the group, instead of on every probe row.
+   bool buildSideGroupJoinAggregates = false;
+};
+} // namespace lingodb::compiler::dialect::relalg
+#endif //LINGODB_COMPILER_DIALECT_RELALG_PLANNEROPTIONS_H

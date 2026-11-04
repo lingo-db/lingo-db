@@ -227,7 +227,10 @@ ColumnSet AggregationOp::getUsedColumns() {
    return used;
 }
 ColumnSet GroupJoinOp::getCreatedColumns() {
-   return ColumnSet::fromArrayAttr(getComputedCols());
+   auto created = ColumnSet::fromArrayAttr(getComputedCols());
+   // build-side passthrough columns (any/min/max over a build column) are produced by the GroupJoin too
+   if (auto bm = getBuildMapping()) created.insert(ColumnSet::fromArrayAttr(*bm));
+   return created;
 }
 ColumnSet GroupJoinOp::getUsedColumns() {
    auto used = relalg::detail::getUsedColumns(getOperation());
@@ -236,6 +239,17 @@ ColumnSet GroupJoinOp::getUsedColumns() {
    getOperation()->walk([&](relalg::AggrFuncOp aggrFn) {
       used.insert(&aggrFn.getAttr().getColumn());
    });
+   // the build-side source columns (fromExisting) of the passthrough mapping are read from the build side
+   if (auto bm = getBuildMapping()) {
+      for (auto attr : *bm) {
+         auto def = mlir::cast<tuples::ColumnDefAttr>(attr);
+         if (auto fromExisting = def.getFromExisting()) {
+            for (auto e : mlir::cast<mlir::ArrayAttr>(fromExisting)) {
+               used.insert(&mlir::cast<tuples::ColumnRefAttr>(e).getColumn());
+            }
+         }
+      }
+   }
    return used;
 }
 ColumnSet GroupJoinOp::getAvailableColumns(AvailabilityCache&) {

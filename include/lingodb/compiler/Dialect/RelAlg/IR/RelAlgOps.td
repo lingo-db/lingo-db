@@ -240,7 +240,7 @@ def AggregationOp : RelAlg_Op<"aggregation", [Pure,Operator,UnaryOperator,Declar
 def GroupJoinOp : RelAlg_Op<"groupjoin", [Pure,Operator,BinaryOperator]> {
     let summary = "groupjoin operation";
 
-    let arguments = (ins TupleStream:$left,TupleStream:$right, RelAlg_GroupJoinBehavior:$behavior, ArrayAttr:$leftCols, ArrayAttr:$rightCols, ArrayAttr:$mapped_cols,ArrayAttr:$computed_cols);
+    let arguments = (ins TupleStream:$left,TupleStream:$right, RelAlg_GroupJoinBehavior:$behavior, ArrayAttr:$leftCols, ArrayAttr:$rightCols, ArrayAttr:$mapped_cols,ArrayAttr:$computed_cols, OptionalAttr<ArrayAttr>:$build_mapping);
     let results = (outs TupleStream:$result);
     let regions = (region SizedRegion<1>:$predicate,SizedRegion<1>:$map_func,SizedRegion<1>:$aggr_func);
     let assemblyFormat = [{ $left `,` $right `behavior` `=` $behavior custom<CustRefArr>($leftCols) `=` custom<CustRefArr>($rightCols) custom<CustRegion>($predicate) `mapped` `:` custom<CustDefArr>($mapped_cols) custom<CustRegion>($map_func) `computes` `:` custom<CustDefArr>($computed_cols) custom<CustRegion>($aggr_func)  attr-dict-with-keyword }];

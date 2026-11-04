@@ -2769,10 +2769,25 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
       std::vector<mlir::Location> valueLocations;
       DefMappingCollector defMapping;
       DefMappingCollector additionalColsDefMapping;
+      DefMappingCollector probeGatherDefMapping; // subset of additional cols the probe actually reads
       std::vector<size_t> additionalColsMemberIdx;
       std::vector<Attribute> additionalColsRefs;
       std::vector<mlir::Type> additionalColsTypes;
       std::vector<mlir::Location> additionalColsLocations;
+      // A build column that is only a build-side passthrough source (any/min/max moved to build_mapping)
+      // is stored + scanned but NOT needed on the probe -> exclude it from the per-probe-row gather.
+      relalg::ColumnSet probeUsedCols;
+      groupJoinOp.getPredicate().walk([&](tuples::GetColumnOp g) { probeUsedCols.insert(&g.getAttr().getColumn()); });
+      groupJoinOp.getMapFunc().walk([&](tuples::GetColumnOp g) { probeUsedCols.insert(&g.getAttr().getColumn()); });
+      relalg::ColumnSet buildMappingSources;
+      if (auto bm = groupJoinOp.getBuildMapping()) {
+         for (auto a : *bm) {
+            auto d = mlir::cast<tuples::ColumnDefAttr>(a);
+            for (auto e : mlir::cast<mlir::ArrayAttr>(d.getFromExisting())) {
+               buildMappingSources.insert(&mlir::cast<tuples::ColumnRefAttr>(e).getColumn());
+            }
+         }
+      }
       tuples::ColumnRefAttr marker;
       Member markerMember;
       if (groupJoinOp.getBehavior() == relalg::GroupJoinBehavior::inner) {
@@ -2790,6 +2805,9 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
          auto def = colManager.createDef(c);
          defMapping.push_back({member, def});
          additionalColsDefMapping.push_back({member, def});
+         if (!buildMappingSources.contains(c) || probeUsedCols.contains(c)) {
+            probeGatherDefMapping.push_back({member, def});
+         }
          additionalColsMemberIdx.push_back(members.size() - 1);
          additionalColsRefs.push_back(colManager.createRef(c));
          valueTypes.push_back(c->type);
@@ -2906,8 +2924,8 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
          }
          renameRightDefs.push_back(tuples::ColumnDefAttr::get(getContext(), rightAttr.getName(), rightAttr.getColumnPtr(), rewriter.getArrayAttr(leftAttr)));
       }
-      if (!additionalColsDefMapping.empty()) {
-         unwrap = rewriter.create<subop::GatherOp>(loc, unwrap, unwrappedAggrRef, createColumnDefMemberMappingAttr(getContext(), additionalColsDefMapping));
+      if (!probeGatherDefMapping.empty()) {
+         unwrap = rewriter.create<subop::GatherOp>(loc, unwrap, unwrappedAggrRef, createColumnDefMemberMappingAttr(getContext(), probeGatherDefMapping));
       }
       unwrap = rewriter.create<subop::RenamingOp>(loc, unwrap, rewriter.getArrayAttr(renameLeftDefs));
       auto filtered = translateSelection(unwrap, groupJoinOp.getPredicate(), rewriter, loc);
@@ -2940,6 +2958,14 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
       }
       performAggrFuncReduce(loc, rewriter, distAggrFuncs, unwrappedAggrRef, filtered, reduceNames, defMapping);
 
+      // Build-side passthrough columns (any/min/max over a build column): the build value is already
+      // stored as an additional column (gjval) and emitted by the scan; produce the aggregate's output
+      // column as a renaming of that stored build column -- no per-probe-row reduce needed.
+      if (auto bm = groupJoinOp.getBuildMapping()) {
+         for (auto attr : *bm) {
+            renameRightDefs.push_back(attr);
+         }
+      }
       mlir::Value scan = rewriter.create<subop::ScanOp>(loc, state, createColumnDefMemberMappingAttr(rewriter.getContext(), defMapping));
       if (groupJoinOp.getBehavior() == relalg::GroupJoinBehavior::inner) {
          scan = rewriter.create<subop::FilterOp>(loc, scan, subop::FilterSemantic::all_true, rewriter.getArrayAttr(marker));
