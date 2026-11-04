@@ -4,7 +4,9 @@
 #include "lingodb/catalog/TableCatalogEntry.h"
 
 #include "lingodb/catalog/MLIRTypes.h"
+#include <mlir/IR/Builders.h>
 #include <mlir/IR/MLIRContext.h>
+
 namespace lingodb {
 class NullableType {
    public:

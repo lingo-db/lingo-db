@@ -1,9 +1,6 @@
 #ifndef LINGODB_CATALOG_TYPES_H
 #define LINGODB_CATALOG_TYPES_H
 
-#include <mlir/Dialect/Func/Transforms/Passes.h.inc>
-#include <mlir/IR/Builders.h>
-
 #include <memory>
 #include <optional>
 #include <string>

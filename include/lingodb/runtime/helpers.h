@@ -18,6 +18,14 @@
 
 #define EXPORT extern "C" __attribute__((visibility("default")))
 #define INLINE __attribute__((always_inline)) inline
+// host+device qualifier: under nvcc the VarLen32 core (layout, ctor, getPtr/getLen) must be callable
+// from generated CUDA kernels (the standalone/AOT GPU backend); on the normal (non-CUDA) build this
+// expands to nothing, so it is a no-op there.
+#if defined(__CUDACC__)
+#define LINGODB_HD __device__ __host__
+#else
+#define LINGODB_HD
+#endif
 namespace lingodb::runtime {
 alignas(4096) extern uint16_t bloomMasks[2048];
 
@@ -34,25 +42,33 @@ struct MemoryHelper {
    static void zero(uint8_t* ptr, size_t size) { fill(ptr, 0, size); }
 };
 
-static uint64_t unalignedLoad64(const uint8_t* p) {
+static LINGODB_HD uint64_t unalignedLoad64(const uint8_t* p) {
    uint64_t result;
-   memcpy(&result, p, sizeof(result));
+   __builtin_memcpy(&result, p, sizeof(result));
    return result;
 }
 
-static uint32_t unalignedLoad32(const uint8_t* p) {
+static LINGODB_HD uint32_t unalignedLoad32(const uint8_t* p) {
    uint32_t result;
-   memcpy(&result, p, sizeof(result));
+   __builtin_memcpy(&result, p, sizeof(result));
    return result;
 }
 #if !defined(ASAN_ACTIVE)
-static bool cachelineRemains8(const uint8_t* p) {
+static LINGODB_HD bool cachelineRemains8(const uint8_t* p) {
    return (reinterpret_cast<uintptr_t>(p) & 63) <= 56;
 }
 #endif
-static uint64_t read8PadZero(const uint8_t* p, uint32_t len) {
+static LINGODB_HD uint64_t read8PadZero(const uint8_t* p, uint32_t len) {
    if (len == 0) return 0; //do not dereference!
-#if defined(ASAN_ACTIVE)
+#if defined(__CUDA_ARCH__)
+   // device: read exactly `len` bytes (never past the string -- a GPU buffer's tail may be
+   // unmapped, and there is no cacheline-remains guarantee). Mirrors the device VarLen32 in
+   // src/runtime/GPU/CUDA/StringFuncs.cu.
+   uint64_t x = 0;
+   for (uint32_t i = 0; i < len && i < 8; i++)
+      x |= static_cast<uint64_t>(p[i]) << (i * 8);
+   return x;
+#elif defined(ASAN_ACTIVE)
    uint64_t x = 0;
    memcpy(&x, p, len);
    return x;
@@ -98,7 +114,7 @@ class VarLen32 {
    };
 
    private:
-   void storePtr(const uint8_t* ptr, StorageClass storageClass) {
+   LINGODB_HD void storePtr(const uint8_t* ptr, StorageClass storageClass) {
       uintptr_t* ptrloc = reinterpret_cast<uintptr_t*>((&bytes[4]));
       uintptr_t ptrVal = reinterpret_cast<uintptr_t>(ptr);
       ptrVal <<= 2; // bottom 2 bits hold the storage class
@@ -191,8 +207,8 @@ class VarLen32 {
       assert(false);
       return varLen32;
    }
-   VarLen32() : len(0), first4(0xffffffff), last8(0) {}
-   INLINE VarLen32(const uint8_t* ptr, uint32_t len, StorageClass storageClass = StorageClass::GLOBAL) : len(len) {
+   LINGODB_HD VarLen32() : len(0), first4(0xffffffff), last8(0) {}
+   LINGODB_HD INLINE VarLen32(const uint8_t* ptr, uint32_t len, StorageClass storageClass = StorageClass::GLOBAL) : len(len) {
       if (len > shortLen) {
          this->first4 = unalignedLoad32(ptr);
          storePtr(ptr, storageClass);
@@ -207,30 +223,30 @@ class VarLen32 {
          this->last8 = bytes >> 32;
       }
    }
-   bool isInvalid() {
+   LINGODB_HD bool isInvalid() {
       return first4 == 0xffffffff && len == 0;
    }
-   uint8_t* getPtr() {
+   LINGODB_HD uint8_t* getPtr() {
       if (len <= shortLen) {
          return bytes;
       } else {
          return reinterpret_cast<uint8_t*>((*(uintptr_t*) (&bytes[4])) >> 2);
       }
    }
-   StorageClass getStorageClass() {
+   LINGODB_HD StorageClass getStorageClass() {
       return static_cast<StorageClass>(last8 & 0x3);
    }
-   char* data() {
+   LINGODB_HD char* data() {
       return (char*) getPtr();
    }
-   bool isShort() {
+   LINGODB_HD bool isShort() {
       return len <= shortLen;
    }
-   uint32_t getLen() {
+   LINGODB_HD uint32_t getLen() {
       return len;
    }
 
-   __int128 asI128() {
+   LINGODB_HD __int128 asI128() {
       return i128Val;
    }
 

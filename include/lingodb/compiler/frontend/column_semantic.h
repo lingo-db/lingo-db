@@ -4,6 +4,7 @@
 #include "frontend_type.h"
 #include "lingodb/catalog/Column.h"
 #include "lingodb/compiler/Dialect/TupleStream/ColumnManager.h"
+#include <mlir/IR/Builders.h>
 
 #include <string>
 #include <vector>

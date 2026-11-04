@@ -1,0 +1,44 @@
+cmake_minimum_required(VERSION 3.13.4)
+project(lingodb-standalone-query LANGUAGES CXX C CUDA)
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DMLIR_DISABLED")
+
+
+set(CMAKE_CXX_STANDARD 20 CACHE STRING "C++ standard to conform to")
+
+find_package(Arrow 24 REQUIRED)
+include_directories(${ARROW_INCLUDE_DIR})
+find_package(LLVM 20.1 REQUIRED)
+find_package(CUDAToolkit REQUIRED)
+include_directories(${CUDAToolkit_INCLUDE_DIRS})
+message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR}")
+
+set(CUDA_ARCHITECTURES
+        75
+)
+
+include_directories(${PROJECT_SOURCE_DIR}/include)
+
+include_directories(${LLVM_INCLUDE_DIRS})
+
+
+include_directories(vendored)
+
+set(ENABLE_GPU_BACKEND ON)
+set(GPU_STANDALONE ON)
+add_executable(main
+        tools/standalone-query/main.cpp
+        query.cu
+        src/runtime/GPU/CUDA/MemoryPool.cu
+
+        src/runtime/GPU/CUDA/Properties.cu
+)
+add_subdirectory(src/catalog)
+add_subdirectory(src/runtime)
+add_subdirectory(src/utility)
+add_subdirectory(src/scheduler)
+add_library(execution_utils src/execution/ResultProcessor.cpp)
+target_link_libraries(main runtime scheduler catalog utility LLVMSupport execution_utils)
+target_compile_options(main PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v -G --dopt=on --expt-relaxed-constexpr>
+
+)

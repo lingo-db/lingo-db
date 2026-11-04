@@ -28,3 +28,18 @@ jobs:
         env:
           ENABLE_MIMALLOC: "OFF"
 
+      - name: Test standalone CUDA query tool
+        run: |
+          REPO_ROOT=$(pwd)
+          git config --global --add safe.directory "$REPO_ROOT"
+          bash tools/standalone-query/create-cuda.sh \
+            resources/sql/ssb_simplified/41.sql \
+            resources/data/ssb_simplified-1 \
+            build/lingodb-gpu \
+            /standalone-dir \
+            gh-ci-standalone-cuda-test-branch
+          cd /standalone-dir
+          mkdir build && cd build
+          cmake -DCMAKE_BUILD_TYPE=Release ..
+          cmake --build . -j $(nproc)
+          ./main $REPO_ROOT/resources/data/ssb_simplified-1

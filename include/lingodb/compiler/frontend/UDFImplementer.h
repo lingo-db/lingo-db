@@ -3,7 +3,8 @@
 
 #include "lingodb/catalog/FunctionCatalogEntry.h"
 #include "lingodb/catalog/MLIRTypes.h"
-
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
 #include <lingodb/catalog/FunctionCatalogEntry.h>
 #include <lingodb/catalog/Types.h>
 namespace lingodb::catalog {

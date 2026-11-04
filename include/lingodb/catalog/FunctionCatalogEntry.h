@@ -4,8 +4,9 @@
 #include "Catalog.h"
 #include "Column.h"
 
-#include <mlir/IR/BuiltinOps.h.inc>
+#include <functional>
 #include <vector>
+
 namespace lingodb::catalog {
 class FunctionCatalogEntry : public CatalogEntry {
    protected:
