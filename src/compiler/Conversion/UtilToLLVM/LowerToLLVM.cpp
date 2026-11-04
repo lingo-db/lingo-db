@@ -13,9 +13,17 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/FunctionCallUtils.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/Transforms/Patterns.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 
+#include <mlir/Conversion/GPUToNVVM/GPUToNVVM.h>
+#include <mlir/Dialect/GPU/TransformOps/GPUTransformOps.h>
+
+namespace mlir::memref {
+class MemRefDialect;
+} // namespace mlir::memref
 using namespace mlir;
 
 namespace {
@@ -88,8 +96,24 @@ class ToGenericMemrefOpLowering : public OpConversionPattern<util::ToGenericMemr
    public:
    using OpConversionPattern<util::ToGenericMemrefOp>::OpConversionPattern;
    LogicalResult matchAndRewrite(util::ToGenericMemrefOp op, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
-      auto ptrType = mlir::LLVM::LLVMPointerType::get(getContext());
-      Value elementPtr = rewriter.create<LLVM::ExtractValueOp>(op->getLoc(), ptrType, adaptor.getMemref(), rewriter.getDenseI64ArrayAttr(1));
+      mlir::LLVM::LLVMPointerType ptrType;
+      Value elementPtr;
+      if (auto gpuPtrAddrSpaceAttr = mlir::dyn_cast_or_null<mlir::gpu::AddressSpaceAttr>(op.getMemref().getType().getMemorySpace())) {
+         Value alignedPointerIndex = rewriter.create<mlir::memref::ExtractAlignedPointerAsIndexOp>(op->getLoc(), adaptor.getMemref());
+         Value indexToInt64 = rewriter.create<arith::IndexCastUIOp>(op->getLoc(), rewriter.getI64Type(), alignedPointerIndex);
+         uint32_t addressSpace = 0;
+         switch (gpuPtrAddrSpaceAttr.getValue()) {
+            case gpu::AddressSpace::Global: addressSpace = 0; break;
+            case gpu::AddressSpace::Private: assert(false); break;
+            case gpu::AddressSpace::Workgroup: addressSpace = 3; break;
+         }
+         ptrType = mlir::LLVM::LLVMPointerType::get(getContext(), addressSpace);
+         elementPtr = rewriter.create<LLVM::IntToPtrOp>(op->getLoc(), ptrType, indexToInt64);
+         elementPtr = rewriter.create<LLVM::AddrSpaceCastOp>(op->getLoc(), mlir::LLVM::LLVMPointerType::get(getContext()), elementPtr);
+      } else {
+         ptrType = mlir::LLVM::LLVMPointerType::get(getContext());
+         elementPtr = rewriter.create<LLVM::ExtractValueOp>(op->getLoc(), ptrType, adaptor.getMemref(), rewriter.getDenseI64ArrayAttr(1));
+      }
       rewriter.replaceOp(op, elementPtr);
       return success();
    }
@@ -99,10 +123,13 @@ class ToMemrefOpLowering : public OpConversionPattern<util::ToMemrefOp> {
    using OpConversionPattern<util::ToMemrefOp>::OpConversionPattern;
    LogicalResult matchAndRewrite(util::ToMemrefOp op, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
       auto memrefType = mlir::cast<MemRefType>(op.getMemref().getType());
-
-      auto targetType = typeConverter->convertType(memrefType);
-
       auto targetPointerType = mlir::LLVM::LLVMPointerType::get(getContext());
+
+      std::vector<mlir::Type> structTypes = {targetPointerType, targetPointerType, rewriter.getI64Type()};
+      if (memrefType.getNumDynamicDims() > 0) {
+         return failure();
+      }
+      auto targetType = LLVM::LLVMStructType::getLiteral(getContext(), structTypes);
       Value tpl = rewriter.create<LLVM::UndefOp>(op->getLoc(), targetType);
 
       Value elementPtr = adaptor.getRef();
@@ -148,8 +175,30 @@ class AllocaOpLowering : public OpConversionPattern<util::AllocaOp> {
          entries = rewriter.create<mlir::LLVM::ConstantOp>(loc, rewriter.getI64Type(), rewriter.getI64IntegerAttr(staticSize));
       }
       auto elemType = typeConverter->convertType(genericMemrefType.getElementType());
-      auto elemPtrType = mlir::LLVM::LLVMPointerType::get(getContext());
-      mlir::Value allocatedElementPtr = rewriter.create<LLVM::AllocaOp>(loc, elemPtrType, elemType, entries, 0);
+      // On AMDGPU, an alloca must live in the private address space (5); the
+      // flat/generic space (0) used everywhere else cannot back a stack slot
+      // (the backend fails to select the frame index). Inside a gpu.module
+      // allocate in addrspace 5 and addrspacecast back to the generic pointer
+      // the rest of the lowering threads around as a flat i64. On the host this
+      // stays addrspace 0.
+      //
+      // NVPTX is the opposite: its data layout has no alloca address space, i.e.
+      // stack slots live in addrspace 0. Emitting addrspace(5) there produces an
+      // alloca outside the layout's stack space -- the backend miscompiles it and
+      // every kernel touching a util.alloca faults. So the device address space
+      // has to follow the GPU target, not just "is this a gpu.module".
+#ifdef LINGODB_GPU_CUDA
+      constexpr unsigned kDeviceAllocaAddrSpace = 0u;
+#else
+      constexpr unsigned kDeviceAllocaAddrSpace = 5u;
+#endif
+      unsigned allocaAddrSpace = allocOp->getParentOfType<mlir::gpu::GPUModuleOp>() ? kDeviceAllocaAddrSpace : 0u;
+      auto allocaPtrType = mlir::LLVM::LLVMPointerType::get(getContext(), allocaAddrSpace);
+      mlir::Value allocatedElementPtr = rewriter.create<LLVM::AllocaOp>(loc, allocaPtrType, elemType, entries, 0);
+      if (allocaAddrSpace != 0) {
+         auto genericPtrType = mlir::LLVM::LLVMPointerType::get(getContext());
+         allocatedElementPtr = rewriter.create<LLVM::AddrSpaceCastOp>(loc, genericPtrType, allocatedElementPtr);
+      }
       rewriter.replaceOp(allocOp, allocatedElementPtr);
 
       return success();
@@ -791,9 +840,19 @@ struct UtilToLLVMLoweringPass
       LowerToLLVMOptions options(&getContext(), dataLayoutAnalysis.getAtOrAbove(op));
 
       LLVMTypeConverter typeConverter(&getContext(), options, &dataLayoutAnalysis);
+      typeConverter.addConversion([&](mlir::MemRefType t) -> Type {
+         /*if (auto addrSpace = mlir::dyn_cast_or_null<mlir::gpu::AddressSpaceAttr>(t.getMemorySpace())) {
+            auto addressSpaceValue = mlir::IntegerAttr::get(mlir::IntegerType::get(&getContext(), 64), static_cast<unsigned>(addrSpace.getValue()));
+            return mlir::MemRefType::get(t.getShape(), t.getElementType(), t.getLayout(), addressSpaceValue);
+         }*/
+         return t;
+      });
+
       RewritePatternSet patterns(&getContext());
       util::populateUtilToLLVMConversionPatterns(typeConverter, patterns);
       mlir::populateFunctionOpInterfaceTypeConversionPattern<mlir::func::FuncOp>(patterns, typeConverter);
+      mlir::scf::populateSCFStructuralTypeConversions(typeConverter, patterns);
+
       mlir::populateCallOpTypeConversionPattern(patterns, typeConverter);
       mlir::populateReturnOpTypeConversionPattern(patterns, typeConverter);
       mlir::populateBranchOpInterfaceTypeConversionPattern(patterns, typeConverter);
@@ -802,13 +861,14 @@ struct UtilToLLVMLoweringPass
       patterns.add<ArithSelectTypeConversionPattern>(typeConverter, patterns.getContext());
       LLVMConversionTarget target(getContext());
       target.addIllegalDialect<util::UtilDialect>();
-      target.addLegalDialect<LLVM::LLVMDialect>();
+      target.addLegalDialect<LLVM::LLVMDialect, mlir::memref::MemRefDialect, arith::ArithDialect>();
       auto hasUtilType = [&](TypeConverter& converter, TypeRange types) {
          return llvm::any_of(types, [&](auto t) { return isUtilType(t, converter); });
       };
       auto opIsWithoutUtilTypes = [&](Operation* op) { return !hasUtilType(typeConverter, op->getOperandTypes()) && !hasUtilType(typeConverter, op->getResultTypes()); };
 
       target.addDynamicallyLegalOp<mlir::func::CallOp, mlir::func::CallIndirectOp, mlir::func::ReturnOp, mlir::arith::SelectOp>(opIsWithoutUtilTypes);
+      target.addDynamicallyLegalOp<scf::IfOp, scf::ConditionOp, scf::YieldOp, scf::ForOp, scf::WhileOp>(opIsWithoutUtilTypes);
       target.addDynamicallyLegalDialect<mlir::cf::ControlFlowDialect>(opIsWithoutUtilTypes);
 
       target.addDynamicallyLegalOp<func::FuncOp>([&](func::FuncOp op) {

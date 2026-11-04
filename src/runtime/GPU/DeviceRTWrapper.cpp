@@ -14,10 +14,30 @@ namespace runtime = lingodb::runtime;
 extern "C" void mgpu_track_query_alloc(void* ptr); // NOLINT(readability-identifier-naming): runtime entry point, called by name
 extern "C" void mgpu_untrack_query_alloc(void* ptr); // NOLINT(readability-identifier-naming)
 
+uint8_t* runtime::DeviceMemoryFuncs::getPtrForArray(const uint64_t arraySize) {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   // std::cout << "[DeviceMemoryFuncs::getPtrForArray()]ExecCTX_ptr = " << (void*) executionContext << " " << arraySize << "\n";
+   assert(executionContext);
+   uint8_t* p = executionContext->getGPUMemManager().getPtrForArray(arraySize);
+   mgpu_track_query_alloc(p);
+   return p;
+}
+
 void runtime::DeviceMemoryFuncs::freePtrForArray(uint8_t* arrayPtr) {
    auto* executionContext = runtime::getCurrentExecutionContext();
    // std::cout << "[DeviceMemoryFuncs::getPtrForArray()]ExecCTX_ptr = " << (void*) executionContext << " " << arraySize << "\n";
    assert(executionContext);
    mgpu_untrack_query_alloc(arrayPtr); // freed explicitly now; drop from the reclaim list to avoid a double free
    return executionContext->getGPUMemManager().freeArray(arrayPtr);
+}
+
+void runtime::DeviceMemoryFuncs::syncStream(uint8_t* streamPtr) {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   executionContext->getGPUMemManager().syncStream(streamPtr);
+}
+
+void runtime::DeviceMemoryFuncs::threadSendToGPUSync(uint8_t* hostPtr, uint8_t* devicePtr, size_t numBytes) {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   assert(executionContext);
+   executionContext->getGPUMemManager().moveToDevice(hostPtr, devicePtr, numBytes, true);
 }

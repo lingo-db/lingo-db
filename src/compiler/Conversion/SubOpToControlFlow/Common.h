@@ -18,8 +18,10 @@
 #include "lingodb/compiler/runtime/ArrowTable.h"
 #include "lingodb/compiler/runtime/Buffer.h"
 #include "lingodb/compiler/runtime/DataSourceIteration.h"
+#include "lingodb/compiler/runtime/DumpRuntime.h"
 #include "lingodb/compiler/runtime/EntryLock.h"
 #include "lingodb/compiler/runtime/ExecutionContext.h"
+#include "lingodb/compiler/runtime/GPU/DeviceRTWrapper.h"
 #include "lingodb/compiler/runtime/GrowingBuffer.h"
 #include "lingodb/compiler/runtime/HashMultiMap.h"
 #include "lingodb/compiler/runtime/Hashtable.h"
@@ -36,16 +38,15 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/Func/Transforms/FuncConversions.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
-#include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/DialectConversion.h"
-#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
 
 #include <stack>
@@ -187,4 +188,5 @@ inline TupleType convertTuple(TupleType tupleType, TypeConverter& typeConverter)
 inline mlir::Value hashKeys(llvm::SmallVector<mlir::Value> keys, OpBuilder& rewriter, Location loc) {
    return rewriter.create<db::Hash>(loc, keys);
 }
+
 } // namespace lingodb::compiler::subop_to_cf

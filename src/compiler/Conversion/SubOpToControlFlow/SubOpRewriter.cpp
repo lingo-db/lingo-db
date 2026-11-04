@@ -1,18 +1,76 @@
-#include "SubOpRewriter.h"
+#include "Patterns.h"
 
 using namespace mlir;
 
 namespace lingodb::compiler::subop_to_cf {
 
+mlir::gpu::GPUFuncOp SubOpRewriter::finalizeGPUKernel() {
+   // We have aggregated all input types, now we need to create a function
+   static uint32_t kernelId{0};
+   llvm::SmallVector<mlir::Type, 4> kernelInputTypes;
+   for (auto arg : kernelBlock->getArguments()) {
+      kernelInputTypes.push_back(arg.getType());
+   }
+   atStartOf(gpuModule.getBody(), [&](SubOpRewriter& rewriter) {
+      gpuStepKernel = rewriter.create<mlir::gpu::GPUFuncOp>(gpuModule.getLoc(), "kernel_" + std::to_string(kernelId++), mlir::FunctionType::get(getContext(), kernelInputTypes, {}));
+   });
+   gpuStepKernel.getBlocks().pop_front(); // We already have a block, no need for an implicit one.
+   assert(gpuStepKernel.getBlocks().empty());
+   gpuStepKernel.getBlocks().push_back(kernelBlock);
+   gpuStepKernel->setAttr(mlir::gpu::GPUDialect::getKernelFuncAttrName(), builder.getUnitAttr());
+   return gpuStepKernel;
+}
+
+void SubOpRewriter::atGPUStepLaunch(mlir::Location loc, const std::function<void(GPUStepLaunch&)>& fn) {
+   auto wrapper = getGPUStepWrapper();
+   mlir::Block* wrapperBody = &wrapper.getBody().front();
+   mlir::OpBuilder::InsertionGuard guard(builder);
+   builder.setInsertionPoint(stepKernelLocals.firstFreeInWrapper ? stepKernelLocals.firstFreeInWrapper : &wrapperBody->back());
+   GPUStepLaunch launch;
+   launch.wrapper = wrapper;
+   launch.contextPtr = create<mlir::UnrealizedConversionCastOp>(loc, getLLVMPtrType(), wrapperBody->getArgument(2)).getResult(0);
+   launch.gridDimX = create<mlir::arith::IndexCastOp>(loc, getIndexType(), wrapperBody->getArgument(3));
+   launch.blockDimX = create<mlir::arith::IndexCastOp>(loc, getIndexType(), wrapperBody->getArgument(4));
+   launch.stream = create<mlir::UnrealizedConversionCastOp>(loc, mlir::gpu::AsyncTokenType::get(getContext()), wrapperBody->getArgument(5)).getResult(0);
+   launch.one = create<mlir::arith::ConstantOp>(loc, getIntegerAttr(getIndexType(), 1));
+   launch.kernelArgs = stepKernelLocals.deviceArrays;
+   fn(launch);
+}
+
+void SubOpRewriter::launchGPUKernelAndWait(mlir::Location loc, mlir::gpu::GPUFuncOp kernel, llvm::StringRef timerName, mlir::gpu::KernelDim3 grid, mlir::gpu::KernelDim3 block, int32_t dynamicSharedMemBytes, mlir::ValueRange args, mlir::Value stream, bool cooperative) {
+   mlir::Value dynamicSharedMem = create<mlir::arith::ConstantIntOp>(loc, dynamicSharedMemBytes, 32);
+   mlir::Value name = create<util::CreateConstVarLen>(loc, util::VarLen32Type::get(getContext()), timerName);
+   mlir::Value start = create<mlir::arith::ConstantIntOp>(loc, 1, 1);
+   mlir::Value stop = create<mlir::arith::ConstantIntOp>(loc, 0, 1);
+   rt::DumpRuntime::kernelTimer(*this, loc)({name, start});
+   mlir::Value done = create<mlir::gpu::LaunchFuncOp>(loc, kernel, grid, block, dynamicSharedMem, args, mlir::gpu::AsyncTokenType::get(getContext()), mlir::ValueRange{stream}).getAsyncToken();
+   done = create<mlir::UnrealizedConversionCastOp>(loc, getI8PtrType(), done).getResult(0);
+   rt::DeviceMemoryFuncs::syncStream(*this, loc)({done});
+   rt::DumpRuntime::kernelTimer(*this, loc)({name, stop});
+}
+
+mlir::func::FuncOp SubOpRewriter::getOrCreatePrivateDeviceFunc(mlir::gpu::GPUModuleOp gpuModule, llvm::StringRef name, mlir::FunctionType type) {
+   if (auto existing = gpuModule.lookupSymbol<mlir::func::FuncOp>(name)) {
+      if (existing.getFunctionType() != type) {
+         std::string msg;
+         llvm::raw_string_ostream os(msg);
+         os << "device function " << name << " declared as " << existing.getFunctionType() << " and as " << type;
+         llvm::report_fatal_error(llvm::StringRef(msg));
+      }
+      return existing;
+   }
+   mlir::func::FuncOp fn;
+   auto privAttr = builder.getStringAttr("private");
+   atStartOf(gpuModule.getBody(), [&](SubOpRewriter& rewriter) {
+      fn = rewriter.create<mlir::func::FuncOp>(gpuModule.getLoc(), name, type, privAttr, mlir::ArrayAttr{}, mlir::ArrayAttr{});
+   });
+   return fn;
+}
+
 mlir::Value SubOpRewriter::storeStepRequirements(mlir::Value exclude) {
    auto outerMapping = executionStepContexts.top().outerMapping;
    auto executionStep = executionStepContexts.top().executionStep;
-   llvm::SmallVector<mlir::Type> types;
-   for (auto [param, arg, isThreadLocal] : llvm::zip(executionStep.getInputs(), executionStep.getSubOps().front().getArguments(), executionStep.getIsThreadLocal())) {
-      if (exclude && arg == exclude && arg.hasOneUse()) continue;
-      mlir::Value input = outerMapping.lookup(param);
-      types.push_back(input.getType());
-   }
+   std::vector<mlir::Type> types = getExecutionStepParamTypes(executionStep, outerMapping, exclude);
    auto tupleType = mlir::TupleType::get(getContext(), types);
    mlir::Value contextPtr = create<util::AllocaOp>(builder.getUnknownLoc(), util::RefType::get(getContext(), tupleType), mlir::Value());
    size_t offset = 0;
@@ -23,6 +81,76 @@ mlir::Value SubOpRewriter::storeStepRequirements(mlir::Value exclude) {
    }
    contextPtr = create<util::GenericMemrefCastOp>(builder.getUnknownLoc(), barePtrType, contextPtr);
    return contextPtr;
+}
+
+size_t SubOpRewriter::getNumStepParams() {
+   auto outerMapping = executionStepContexts.top().outerMapping;
+   auto executionStep = executionStepContexts.top().executionStep;
+   return getExecutionStepParamTypes(executionStep, outerMapping).size();
+}
+
+mlir::TupleType SubOpRewriter::getStepParamsTupleTypeWithExtras(llvm::ArrayRef<mlir::Type> extraTypes) {
+   auto outerMapping = executionStepContexts.top().outerMapping;
+   auto executionStep = executionStepContexts.top().executionStep;
+   auto types = getExecutionStepParamTypes(executionStep, outerMapping);
+   types.insert(types.end(), extraTypes.begin(), extraTypes.end());
+   return mlir::TupleType::get(getContext(), types);
+}
+
+mlir::Value SubOpRewriter::storeStepRequirementsGPU(llvm::ArrayRef<mlir::Value> extras) {
+   auto outerMapping = executionStepContexts.top().outerMapping;
+   auto executionStep = executionStepContexts.top().executionStep;
+   auto loc = executionStep->getLoc();
+   auto* ctxt = executionStep->getContext();
+   std::vector<mlir::Type> types = getExecutionStepParamTypes(executionStep, outerMapping);
+   for (auto e : extras) types.push_back(e.getType());
+   mlir::TupleType tupleType = mlir::TupleType::get(ctxt, types);
+   util::RefType tupleRefType = util::RefType::get(ctxt, tupleType);
+   mlir::Value contextPtrCPU = create<util::AllocaOp>(loc, tupleRefType, mlir::Value());
+   mlir::Value tupleTySize = create<util::SizeOfOp>(loc, getIndexType(), tupleType);
+   mlir::Value contextPtrGPU = rt::DeviceMemoryFuncs::getPtrForArray(*this, loc)({tupleTySize})[0];
+   contextPtrGPU = create<util::GenericMemrefCastOp>(loc, tupleRefType, contextPtrGPU);
+   size_t offset{0};
+   for (auto param : executionStep.getInputs()) {
+      mlir::Value input = outerMapping.lookup(param);
+      auto memberRef = create<util::TupleElementPtrOp>(loc, util::RefType::get(ctxt, input.getType()), contextPtrCPU, offset++);
+      create<util::StoreOp>(loc, input, memberRef, mlir::Value());
+   }
+   for (auto extraValue : extras) {
+      auto memberRef = create<util::TupleElementPtrOp>(loc, util::RefType::get(ctxt, extraValue.getType()), contextPtrCPU, offset++);
+      create<util::StoreOp>(loc, extraValue, memberRef, mlir::Value());
+   }
+   rt::DeviceMemoryFuncs::threadSendToGPUSync(*this, loc)({contextPtrCPU, contextPtrGPU, tupleTySize});
+   return contextPtrGPU;
+}
+
+mlir::Value SubOpRewriter::loadGPUStepContext(mlir::Location loc, mlir::TypeConverter* typeConverter) {
+   mlir::Value contextArg = getGPUKernelBody()->addArgument(getLLVMPtrType(), loc);
+   mlir::Value context = create<mlir::UnrealizedConversionCastOp>(loc, getI8PtrType(), contextArg).getResult(0);
+   loadStepRequirements(context, typeConverter);
+   return context;
+}
+
+void SubOpRewriter::finalizeAndLaunchGPUKernel(mlir::Location loc, int32_t dynamicSharedMemBytes, const std::function<std::vector<mlir::Value>(GPUStepLaunch&)>& ownArgs) {
+   mlir::gpu::GPUFuncOp kernel = finalizeGPUKernel();
+   atGPUStepLaunch(loc, [&](GPUStepLaunch& launch) {
+      std::vector<mlir::Value> kernelArgs = launch.kernelArgs;
+      std::vector<mlir::Value> own = ownArgs ? ownArgs(launch) : std::vector<mlir::Value>{launch.contextPtr};
+      kernelArgs.insert(kernelArgs.end(), own.begin(), own.end());
+      const auto block = mlir::gpu::KernelDim3{.x = launch.blockDimX, .y = launch.one, .z = launch.one};
+      const auto grid = mlir::gpu::KernelDim3{.x = launch.gridDimX, .y = launch.one, .z = launch.one};
+      launchGPUKernelAndWait(loc, kernel, kernel.getName(), grid, block, dynamicSharedMemBytes, kernelArgs, launch.stream);
+   });
+}
+
+mlir::Value SubOpRewriter::storeGPUStepContext(mlir::Location loc, llvm::ArrayRef<mlir::Value> extras) {
+   return create<util::GenericMemrefCastOp>(loc, getI8PtrType(), storeStepRequirementsGPU(extras));
+}
+
+void SubOpRewriter::callGPUStepWrapper(mlir::Location loc, mlir::Value context, mlir::Value gridDimX, mlir::Value blockDimX, mlir::Value stream, bool cooperative) {
+   mlir::Value noBatches = create<util::InvalidRefOp>(loc, getI8PtrType());
+   mlir::Value zeroBatches = create<mlir::arith::ConstantIntOp>(loc, 0, 32);
+   create<mlir::func::CallOp>(loc, getGPUStepWrapper(), mlir::ValueRange{noBatches, zeroBatches, context, gridDimX, blockDimX, stream});
 }
 
 void SubOpRewriter::cleanup() {
@@ -36,14 +164,11 @@ void SubOpRewriter::cleanup() {
 }
 
 SubOpRewriter::Guard SubOpRewriter::loadStepRequirements(mlir::Value contextPtr, mlir::TypeConverter* typeConverter, mlir::Value exclude) {
+   auto loc = builder.getUnknownLoc();
+   // Maps arguments to the parameters loaded from contextPtr. Returns rewriter with a new IRMapping.
    auto outerMapping = executionStepContexts.top().outerMapping;
    auto executionStep = executionStepContexts.top().executionStep;
-   llvm::SmallVector<mlir::Type> types;
-   for (auto [param, arg, isThreadLocal] : llvm::zip(executionStep.getInputs(), executionStep.getSubOps().front().getArguments(), executionStep.getIsThreadLocal())) {
-      if (exclude && arg == exclude && arg.hasOneUse()) continue;
-      mlir::Value input = outerMapping.lookup(param);
-      types.push_back(input.getType());
-   }
+   std::vector<mlir::Type> types = getExecutionStepParamTypes(executionStep, outerMapping, exclude);
    auto tupleType = mlir::TupleType::get(getContext(), types);
    contextPtr = create<util::GenericMemrefCastOp>(builder.getUnknownLoc(), util::RefType::get(getContext(), tupleType), contextPtr);
    Guard guard(*this);

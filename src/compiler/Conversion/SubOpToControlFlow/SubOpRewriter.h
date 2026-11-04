@@ -2,6 +2,7 @@
 #pragma once
 #include "EntryStorageHelper.h"
 #include "PatternBase.h"
+#include "QueryLoweringState.h"
 
 namespace lingodb::compiler::subop_to_cf {
 struct InFlightTupleStream {
@@ -11,6 +12,7 @@ struct InFlightTupleStream {
 
 class SubOpRewriter {
    PatternList& patternList;
+   QueryLoweringState& queryState;
    mlir::OpBuilder builder;
    llvm::SmallVector<mlir::IRMapping> valueMapping;
    llvm::DenseMap<mlir::Value, InFlightTupleStream> inFlightTupleStreams;
@@ -18,6 +20,12 @@ class SubOpRewriter {
    llvm::DenseSet<mlir::Operation*> isErased;
    llvm::SmallVector<mlir::Operation*> toRewrite;
    mlir::Operation* currentStreamLoc = nullptr;
+
+   mlir::gpu::GPUModuleOp gpuModule; // container for device funcs
+   mlir::gpu::GPUFuncOp gpuStepKernel; // contains execution step code
+   mlir::Block* kernelBlock{nullptr}; // aggregate arguments to later create kernel from it.
+   mlir::func::FuncOp gpuStepWrapper; // callback passed to runtime
+
    struct ExecutionStepContext {
       subop::ExecutionStepOp executionStep;
       mlir::IRMapping& outerMapping;
@@ -27,11 +35,70 @@ class SubOpRewriter {
    util::RefType barePtrType;
 
    public:
-   SubOpRewriter(PatternList& patternList, subop::ExecutionStepOp executionStep, mlir::IRMapping& outerMapping) : patternList(patternList), builder(executionStep), executionStepContexts{} {
+   SubOpRewriter(PatternList& patternList, QueryLoweringState& queryState, subop::ExecutionStepOp executionStep, mlir::IRMapping& outerMapping) : patternList(patternList), queryState(queryState), builder(executionStep), executionStepContexts{} {
       valueMapping.push_back(mlir::IRMapping());
       executionStepContexts.push({executionStep, outerMapping});
       barePtrType = util::RefType::get(getContext(), builder.getI8Type());
    }
+
+   // Kernel-local arrays of this step: CreateKernelLocalOpLoweringGPU (writer,
+   // Patterns/KernelLocal.cpp) allocates each array in the step wrapper and frees it at the
+   // wrapper's end; every scan that launches the step's kernel (readers) passes the arrays as the
+   // leading kernel arguments and inserts the launch before the first free.
+   struct StepKernelLocals {
+      std::vector<mlir::Value> deviceArrays; // leading kernel launch arguments, in order
+      mlir::Operation* firstFreeInWrapper = nullptr; // launch insertion point
+   } stepKernelLocals;
+
+   mlir::gpu::GPUFuncOp finalizeGPUKernel();
+   void setGPUModule(mlir::gpu::GPUModuleOp newGPUModule) {
+      assert(!gpuModule && "We expect only one gpu module for a rewriter!");
+      gpuModule = newGPUModule;
+   }
+   void setGPUStepWrapper(mlir::func::FuncOp wrapper) {
+      assert(!gpuStepWrapper && "We expect only one wrapper per step for a rewriter!");
+      gpuStepWrapper = wrapper;
+   }
+   void setGPUKernelBody(mlir::Block* block) {
+      assert(!kernelBlock && "We expect only one block per step for a rewriter!");
+      kernelBlock = block;
+   }
+   auto getGPUKernelFunc() {
+      assert(gpuStepKernel && "GPU kernel func must be valid!");
+      return gpuStepKernel;
+   }
+   auto getGPUKernelBody() {
+      assert(kernelBlock && "GPU module must be valid!");
+      return kernelBlock;
+   }
+   auto getGPUModule() { return gpuModule; }
+   auto getGPUStepWrapper() {
+      assert(gpuStepWrapper && "GPU wrapper must be valid!");
+      return gpuStepWrapper;
+   }
+
+   // Get-or-create a private external device-function declaration in the (shared) gpu.module.
+   // Needed because several merge/create steps share one module and would otherwise redefine
+   // fixed-name runtime declarations (mergeThreadToGlobal, GrowingBufferConstruct, ...).
+   mlir::func::FuncOp getOrCreatePrivateDeviceFunc(mlir::gpu::GPUModuleOp gpuModule, llvm::StringRef name, mlir::FunctionType type);
+
+   // Where the step wrapper launches the step's kernel, and the wrapper's launch arguments.
+   // Wrapper signature: (batches, numBatches, context, gridDimX, blockDimX, stream).
+   struct GPUStepLaunch {
+      mlir::func::FuncOp wrapper;
+      mlir::Value contextPtr; // wrapper arg 2 as an LLVM pointer kernel argument
+      mlir::Value gridDimX, blockDimX; // wrapper args 3 and 4, as index
+      mlir::Value stream; // wrapper arg 5, as a !gpu.async.token
+      mlir::Value one; // index 1, for the unused y and z dimensions
+      std::vector<mlir::Value> kernelArgs; // the step's kernel-local arrays; the kernel's own arguments follow
+   };
+   // Runs `fn` in the step wrapper, before the first kernel-local free (or the terminator).
+   void atGPUStepLaunch(mlir::Location loc, const std::function<void(GPUStepLaunch&)>& fn);
+   // Launches `kernel` on `stream` and waits for it, timed as `timerName` (LINGODB_KERNEL_TIMES).
+   // `cooperative`: the kernel synchronizes the whole grid (grid.sync()), so the runtime's
+   // cooperative launch is switched on for this one launch; its grid must fit the device at once.
+   void launchGPUKernelAndWait(mlir::Location loc, mlir::gpu::GPUFuncOp kernel, llvm::StringRef timerName, mlir::gpu::KernelDim3 grid, mlir::gpu::KernelDim3 block, int32_t dynamicSharedMemBytes, mlir::ValueRange args, mlir::Value stream, bool cooperative = false);
+
    auto getIndexType() { return builder.getIndexType(); }
    auto setInsertionPointAfter(mlir::Operation* op) { return builder.setInsertionPointAfter(op); }
    auto getIntegerAttr(mlir::Type t, int64_t v) { return builder.getIntegerAttr(t, v); }
@@ -41,10 +108,62 @@ class SubOpRewriter {
    auto getI8Type() { return builder.getI8Type(); }
    auto getI1Type() { return builder.getI1Type(); }
    auto getI64Type() { return builder.getI64Type(); }
+   auto getI32Type() { return builder.getI32Type(); }
+   auto getLLVMPtrType() { return mlir::LLVM::LLVMPointerType::get(getContext()); }
    auto getI8PtrType() { return util::RefType::get(getI8Type()); }
    auto getStringAttr(const Twine& bytes) { return builder.getStringAttr(bytes); }
    auto getPtrType() { return barePtrType; }
+   std::vector<mlir::Type> getExecutionStepParamTypes(subop::ExecutionStepOp& executionStep, mlir::IRMapping& outerMapping, mlir::Value exclude = {}) {
+      std::vector<mlir::Type> types;
+      for (auto [param, arg, isThreadLocal] : llvm::zip(executionStep.getInputs(), executionStep.getSubOps().front().getArguments(), executionStep.getIsThreadLocal())) {
+         if (exclude && arg == exclude && arg.hasOneUse()) continue;
+         mlir::Value input = outerMapping.lookup(param);
+         types.push_back(input.getType());
+      }
+      return types;
+   }
    mlir::Value storeStepRequirements(mlir::Value exclude = {});
+   // Stores the step's inputs into a context tuple on the host and sends it to the device; returns
+   // the device tuple. `extras` are appended after the step's inputs, so a kernel can read values
+   // the host prepared for it (a pre-allocated output buffer, a work-stealing counter) from its
+   // context: at the tuple indices getNumStepParams() + 0, +1, ... of the tuple type
+   // getStepParamsTupleTypeWithExtras gives.
+   mlir::Value storeStepRequirementsGPU(llvm::ArrayRef<mlir::Value> extras = {});
+   size_t getNumStepParams();
+   mlir::TupleType getStepParamsTupleTypeWithExtras(llvm::ArrayRef<mlir::Type> extraTypes);
+
+   // The skeleton of a GPU step whose kernel one pattern builds, in the order a pattern uses it:
+   //   rewriter.inGPUKernelBody([&](SubOpRewriter& rewriter) {
+   //      rewriter.loadGPUStepContext(loc, typeConverter);
+   //      ... the kernel's body, e.g. a loop that replaceTupleStream()s per row ...
+   //   });
+   //   rewriter.finalizeAndLaunchGPUKernel(loc);
+   //   mlir::Value context = rewriter.storeGPUStepContext(loc);
+   //   ... stream, grid and block dims ...
+   //   rewriter.callGPUStepWrapper(loc, context, grid, block, stream);
+   //
+   // Runs `fn` with the insertion point at the end of the step's (not yet finalized) kernel body.
+   template <class Fn>
+   void inGPUKernelBody(const Fn& fn) {
+      mlir::OpBuilder::InsertionGuard guard(builder);
+      builder.setInsertionPoint(&getGPUKernelBody()->back());
+      fn(*this);
+   }
+   // In the kernel body: appends the kernel's context argument and loads the step's inputs from it
+   // (loadStepRequirements, which also resolves this worker's kernel-local slots). Returns the
+   // context as an i8 ref, for a kernel that reads extras from it.
+   mlir::Value loadGPUStepContext(mlir::Location loc, mlir::TypeConverter* typeConverter);
+   // Finalizes the step's kernel and emits its launch into the step wrapper, with the grid and block
+   // dims and on the stream the wrapper is called with. The kernel is launched with the step's
+   // kernel-local arrays followed by its own arguments: the step context alone, or what `ownArgs`
+   // returns (called at the launch, so it can create the values there).
+   void finalizeAndLaunchGPUKernel(mlir::Location loc, int32_t dynamicSharedMemBytes = 0, const std::function<std::vector<mlir::Value>(GPUStepLaunch&)>& ownArgs = {});
+   // storeStepRequirementsGPU as the i8 ref the step wrapper takes.
+   mlir::Value storeGPUStepContext(mlir::Location loc, llvm::ArrayRef<mlir::Value> extras = {});
+   // Calls the step wrapper for a kernel that reads no batches: (null, 0, context, gridDimX,
+   // blockDimX, stream), all dims i32 and -1 for auto-sized. `cooperative` switches the cooperative
+   // launch (a kernel that synchronizes the grid) on around the call.
+   void callGPUStepWrapper(mlir::Location loc, mlir::Value context, mlir::Value gridDimX, mlir::Value blockDimX, mlir::Value stream, bool cooperative = false);
    void cleanup();
    class Guard {
       SubOpRewriter& rewriter;
@@ -161,6 +280,7 @@ class SubOpRewriter {
    mlir::MLIRContext* getContext() {
       return builder.getContext();
    }
+   QueryLoweringState& getQueryState() { return queryState; }
    operator mlir::OpBuilder&() { return builder; }
 
    void rewrite(mlir::Operation* op, mlir::Operation* before = nullptr);

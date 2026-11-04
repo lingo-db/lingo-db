@@ -56,8 +56,8 @@ class SubOpTupleStreamConsumerConversionPattern : public AbstractSubOpConversion
 };
 
 // Registers patterns into one PatternList. The target a registration belongs to is carried by the
-// NAME of the populate function doing it (...PatternsCPU), so each of those functions is a
-// complete, read-top-to-bottom manifest of the pattern set that target uses.
+// NAME of the populate function doing it (...PatternsCPU / ...PatternsGPU), so each of those
+// functions is a complete, read-top-to-bottom manifest of the pattern set that target uses.
 class PatternRegistrar {
    PatternList& patterns;
    mlir::TypeConverter& typeConverter;
@@ -93,6 +93,11 @@ void populatePreAggregationPatternsCPU(PatternRegistrar& patterns);
 void addPreAggrFragmentLookupPatternCPU(PatternRegistrar& patterns);
 void populateReducePatternsCPU(PatternRegistrar& patterns);
 void populateTupleStreamPatternsCPU(PatternRegistrar& patterns);
+// The GPU backend's own patterns, registered FIRST into the GPU list: a backend whose runtime needs
+// a different lowering of some op registers a pattern for it here, and it takes precedence over the
+// generic GPU pattern for that op. Defined by a plugged-in GPU backend (one of its
+// LINGODB_GPU_BACKEND_LOWERING_SOURCES); empty for the cudaRT runtime (SubOpToControlFlow.cpp).
+void populateBackendPatternsGPU(PatternRegistrar& patterns);
 
 void implementBufferIteration(bool parallel, mlir::Value bufferIterator, mlir::Type entryType, mlir::Location loc, SubOpRewriter& rewriter, mlir::TypeConverter& typeConverter, mlir::Operation* op, std::function<void(SubOpRewriter& rewriter, mlir::Value)> fn); // Patterns/Buffer.cpp
 void implementAtomicReduce(subop::ReduceOp reduceOp, SubOpRewriter& rewriter, mlir::Value valueRef, ColumnMapping& mapping); // Patterns/Reduce.cpp

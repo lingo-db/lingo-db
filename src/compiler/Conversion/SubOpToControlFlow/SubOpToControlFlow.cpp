@@ -17,10 +17,113 @@ struct SubOpToControlFlowLoweringPass
 
    SubOpToControlFlowLoweringPass() {}
    void getDependentDialects(DialectRegistry& registry) const override {
-      registry.insert<LLVM::LLVMDialect, db::DBDialect, scf::SCFDialect, mlir::cf::ControlFlowDialect, util::UtilDialect, memref::MemRefDialect, arith::ArithDialect, arrow::ArrowDialect, subop::SubOperatorDialect>();
+      registry.insert<LLVM::LLVMDialect, db::DBDialect, scf::SCFDialect, mlir::cf::ControlFlowDialect, util::UtilDialect, memref::MemRefDialect, arith::ArithDialect, arrow::ArrowDialect, subop::SubOperatorDialect, mlir::gpu::GPUDialect>();
    }
    void runOnOperation() final;
 };
+
+}; // namespace
+
+#if !(GPU_ENABLED == 1 && CUDA_GPU_ENABLED != 1)
+// cudaRT lowers everything with the generic GPU patterns.
+void lingodb::compiler::subop_to_cf::populateBackendPatternsGPU(PatternRegistrar& patterns) {}
+#endif
+namespace {
+PatternList getGPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* ctxt) {
+   PatternList patterns;
+   PatternRegistrar registrar(patterns, typeConverter, ctxt);
+   populateBackendPatternsGPU(registrar);
+   return patterns;
+}
+// The wrapper of a GPU step: the callback (batch*, numBatches, context*, gridDim.x, blockDim.x,
+// stream) through which the host launches the step's kernel, directly or per batch from the runtime
+// (DataSourceIteration::iterateGPU). It starts as a bare return; the pattern that builds the kernel
+// inserts the launch before it (SubOpRewriter::atGPUStepLaunch).
+mlir::func::FuncOp createGPUStepWrapper(SubOpRewriter& rewriter, ModuleOp parentModule, int stepId) {
+   auto loc = parentModule.getLoc();
+   llvm::SmallVector<mlir::Type> argTypes{rewriter.getI8PtrType(), rewriter.getI32Type(), rewriter.getI8PtrType(), rewriter.getI32Type(), rewriter.getI32Type(), rewriter.getI8PtrType()};
+   mlir::func::FuncOp stepWrapper;
+   rewriter.atStartOf(parentModule.getBody(), [&](SubOpRewriter& rewriter) {
+      stepWrapper = rewriter.create<mlir::func::FuncOp>(loc, "gpu_step_" + std::to_string(stepId), mlir::FunctionType::get(rewriter.getContext(), argTypes, TypeRange()));
+      auto* stepWrapperBody = new Block;
+      for (mlir::Type argType : argTypes) stepWrapperBody->addArgument(argType, loc);
+      rewriter.atStartOf(stepWrapperBody, [&](SubOpRewriter& rewriter) {
+         rewriter.create<mlir::func::ReturnOp>(loc);
+      });
+      stepWrapper.getBody().push_back(stepWrapperBody);
+   });
+   return stepWrapper;
+}
+
+// A GPU step is lowered into three places: host code at the step's position (state moves, the call
+// of the wrapper), the step wrapper, and the step's kernel in a gpu.module of its own. The kernel
+// body is a detached block that the patterns fill; the one that drives the step (its scan, sort or
+// merge) finalizes it into a gpu.func (SubOpRewriter::finalizeGPUKernel) and emits the launch.
+void handleExecutionStepGPU(PatternList& patterns, QueryLoweringState& queryState, subop::ExecutionStepOp step, subop::ExecutionGroupOp executionGroup, mlir::IRMapping& mapping, mlir::TypeConverter& typeConverter) {
+   static int stepCounter{0};
+   auto* ctxt = step->getContext();
+   ModuleOp parentModule = step->getParentOfType<ModuleOp>();
+   if (!parentModule->hasAttr(mlir::gpu::GPUDialect::getContainerModuleAttrName())) {
+      parentModule->setAttr(mlir::gpu::GPUDialect::getContainerModuleAttrName(), UnitAttr::get(ctxt));
+   }
+   SubOpRewriter rewriter(patterns, queryState, step, mapping);
+   mlir::func::FuncOp stepWrapper = createGPUStepWrapper(rewriter, parentModule, stepCounter++);
+
+   // One FRESH gpu.module per execution step.
+   //
+   // Never reuse another step's module. Fixed-name device helpers (GrowingBufferInsertWarp,
+   // PreAggregationHTFragInsert*, ...) are declared get-or-create *per module*, and kernels
+   // reference them by symbol, so a module must be self-contained: every symbol a step's
+   // kernels reference is declared in that same step's module. Both historical failure modes
+   // come from mixing steps -- reusing a module and re-`create`ing a fixed name gives
+   // 'redefinition of symbol', while opening a second module mid-query leaves kernels
+   // pointing at the previous module's symbols ('does not reference a valid function').
+   //
+   // Keeping one module per step also preserves the backend's parallelism: GpuPrecompilePtxPass
+   // and GpuModuleToBinaryParallelPass both `llvm::parallelFor` over the gpu.modules, so
+   // collapsing a query to a single module serializes serialization+JIT (~5.5x wall-clock on
+   // TPC-H SF10, even though it is slightly less total work).
+   mlir::gpu::GPUModuleOp gpuModule;
+   rewriter.atStartOf(parentModule.getBody(), [&](SubOpRewriter& rewriter) {
+      gpuModule = rewriter.create<mlir::gpu::GPUModuleOp>(parentModule.getLoc(), "GPU_MODULE_" + std::to_string(stepCounter));
+   });
+   rewriter.setGPUModule(gpuModule);
+
+   mlir::Block* kernelBody = new mlir::Block;
+   rewriter.atStartOf(kernelBody, [&](SubOpRewriter& rewriter) {
+      rewriter.create<mlir::gpu::ReturnOp>(gpuModule.getLoc());
+   });
+   rewriter.setGPUKernelBody(kernelBody);
+
+   rewriter.setGPUStepWrapper(stepWrapper);
+
+   for (auto [param, arg, isThreadLocal] : llvm::zip(step.getInputs(), step.getSubOps().front().getArguments(), step.getIsThreadLocal())) {
+      mlir::Value input = mapping.lookup(param);
+      if (!mlir::cast<mlir::BoolAttr>(isThreadLocal).getValue()) {
+         rewriter.map(arg, input);
+      } else {
+         mlir::OpBuilder b(executionGroup);
+         mlir::Value threadLocal = rt::ThreadLocal::getLocal(b, b.getUnknownLoc())({mapping.lookup(param)})[0];
+         threadLocal = b.create<util::GenericMemrefCastOp>(threadLocal.getLoc(), typeConverter.convertType(arg.getType()), threadLocal);
+         rewriter.map(arg, threadLocal);
+      }
+   }
+   std::vector<mlir::Operation*> ops;
+   for (auto& op : step.getSubOps().front()) {
+      if (&op == step.getSubOps().front().getTerminator()) {
+         break;
+      }
+      ops.push_back(&op);
+   }
+   for (auto* op : ops) {
+      rewriter.rewrite(op, executionGroup);
+   }
+   auto returnOp = mlir::cast<subop::ExecutionStepReturnOp>(step.getSubOps().front().getTerminator());
+   for (auto [i, o] : llvm::zip(returnOp.getInputs(), step.getResults())) {
+      mapping.map(o, rewriter.getMapped(i));
+   }
+   rewriter.cleanup();
+}
 
 PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* ctxt) {
    PatternList patterns;
@@ -42,8 +145,8 @@ PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    populateTupleStreamPatternsCPU(registrar);
    return patterns;
 }
-void handleExecutionStepCPU(PatternList& patternList, subop::ExecutionStepOp step, subop::ExecutionGroupOp executionGroup, mlir::IRMapping& mapping, mlir::TypeConverter& typeConverter) {
-   SubOpRewriter rewriter(patternList, step, mapping);
+void handleExecutionStepCPU(PatternList& patternList, QueryLoweringState& queryState, subop::ExecutionStepOp step, subop::ExecutionGroupOp executionGroup, mlir::IRMapping& mapping, mlir::TypeConverter& typeConverter) {
+   SubOpRewriter rewriter(patternList, queryState, step, mapping);
 
    for (auto [param, arg, isThreadLocal] : llvm::zip(step.getInputs(), step.getSubOps().front().getArguments(), step.getIsThreadLocal())) {
       mlir::Value input = mapping.lookup(param);
@@ -188,9 +291,11 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
 
    //rewriter.rewrite(module.getBody());
    auto cpuPatternList = getCPUPatternList(typeConverter, ctxt);
+   auto gpuPatternList = getGPUPatternList(typeConverter, ctxt);
    llvm::SmallVector<mlir::Operation*> toRemove;
    module->walk([&](subop::ExecutionGroupOp executionGroup) { // walk over "queries"
       mlir::IRMapping mapping;
+      QueryLoweringState queryState; // shared by this query's steps, freed at its end
       //todo: handle arguments of executionGroup
       for (auto& op : executionGroup.getRegion().front().getOperations()) {
          if (auto step = mlir::dyn_cast_or_null<subop::ExecutionStepOp>(&op)) {
@@ -217,7 +322,11 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
                tracingStep = rt::ExecutionStepTracing::start(builder, op.getLoc())({stepLoc})[0];
             }
 #endif
-            handleExecutionStepCPU(cpuPatternList, step, executionGroup, mapping, typeConverter);
+            if (step.isOnGPU()) {
+               handleExecutionStepGPU(gpuPatternList, queryState, step, executionGroup, mapping, typeConverter);
+            } else {
+               handleExecutionStepCPU(cpuPatternList, queryState, step, executionGroup, mapping, typeConverter);
+            }
 #if TRACER
             {
                mlir::OpBuilder builder(executionGroup);
