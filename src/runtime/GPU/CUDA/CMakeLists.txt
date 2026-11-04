@@ -23,6 +23,7 @@ set(CUDA_DEVICE_RT
         Vector.cu
         FlexibleBuffer.cu
         LazyJoinHashtable.cu
+        PreAggregationHashTable.cu
         RTDeviceFuncsIface.cu
         StringFuncs.cu
         DateFuncs.cu

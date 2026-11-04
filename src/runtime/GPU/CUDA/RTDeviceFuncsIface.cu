@@ -5,6 +5,7 @@
 #include "lingodb/runtime/GPU/CUDA/Locking.cuh"
 #include "lingodb/runtime/GPU/CUDA/DeviceHeap.cuh"
 #include "lingodb/runtime/GPU/CUDA/GrowingBuffer.cuh"
+#include "lingodb/runtime/GPU/CUDA/PreAggregationHashTable.cuh"
 #include "lingodb/runtime/GPU/CUDA/BumpAllocator.h"
 #include "lingodb/runtime/GPU/CUDA/CudaUtils.cuh"
 #include "lingodb/runtime/GPU/CUDA/helpers.cuh"
@@ -342,4 +343,107 @@ __device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_warpBufferBoundsCheck(int32_
    if (insertIdx >= 2 * static_cast<int32_t>(warpSize)) __trap();
 }
 
+// --- Pre-aggregation fragments ---
+
+// nSlots: the dedup cache's slot count (the lowering's LINGODB_PREAGG_CACHE_SLOTS).
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_PreAggregationHTFragConstruct(cudaRT::PreAggregationHashtableFragment* preAggrFrag, int32_t typeSize, int32_t nSlots) {
+   new (preAggrFrag) cudaRT::PreAggregationHashtableFragment(typeSize, true, /*useScratch=*/false, nSlots);
+}
+// Same, plus the warp-private scratch (kScratchK slots per warp).
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_PreAggregationHTFragConstructScratch(cudaRT::PreAggregationHashtableFragment* preAggrFrag, int32_t typeSize, int32_t nSlots) {
+   new (preAggrFrag) cudaRT::PreAggregationHashtableFragment(typeSize, true, /*useScratch=*/true, nSlots);
+}
+
+// Empties a constructed fragment's dedup cache and frees its locks. Called by all threads of the
+// block in a kernel that inserts into the fragment. The name dates from when the cache was a
+// shared-memory array each kernel re-bound; it now resets the fragment's own cache.
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_PreAggregationHTFragRebindCache(cudaRT::PreAggregationHashtableFragment* preAggrFrag) {
+   preAggrFrag->resetCache();
+}
+
+__device__ LINGODB_DEVICE_RT_KEEP uint8_t* _mlir_ciface_PreAggregationHTFragInsertWarp(cudaRT::PreAggregationHashtableFragment* preAggrFrag, int64_t hash) {
+   return reinterpret_cast<uint8_t*>(preAggrFrag->insertWarp(hash));
+}
+// Non-collective insert for divergent lanes (an aggregation inside a nested per-group pipeline,
+// e.g. a window feeding the next window's partition table), where the warp-collective insertWarp
+// would wait for lanes that never arrive.
+__device__ uint8_t* _mlir_ciface_PreAggregationHTFragInsertSingle(cudaRT::PreAggregationHashtableFragment* preAggrFrag, int64_t hash) {
+   return reinterpret_cast<uint8_t*>(preAggrFrag->insertSingle(hash));
+}
+
+// The cached hash of dedup cache slot `pos`: lets the probe reject a hash mismatch without loading
+// the occupant entry.
+__device__ LINGODB_DEVICE_RT_KEEP int64_t _mlir_ciface_PreAggregationHTFragCacheHashLoad(cudaRT::PreAggregationHashtableFragment* preAggrFrag, int64_t pos) {
+   return static_cast<int64_t>(preAggrFrag->cacheHash(static_cast<int32_t>(pos)));
+}
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_PreAggregationHTFragCacheHashStore(cudaRT::PreAggregationHashtableFragment* preAggrFrag, int64_t pos, int64_t hash) {
+   preAggrFrag->setCacheHash(static_cast<int32_t>(pos), static_cast<uint64_t>(hash));
+}
+
+// Dedup directory slot `pos` (the shared lowering's directory interface, see
+// PreAggregationLookup.cpp): plain load -- the probe acquires with PreAggregationHTFragCacheAcquire
+// only on a hit, before it reads the entry -- and release-publish of a fresh entry.
+__device__ LINGODB_DEVICE_RT_KEEP uint8_t* _mlir_ciface_PreAggregationHTFragCacheLoad(cudaRT::PreAggregationHashtableFragment* preAggrFrag, int64_t pos) {
+   return reinterpret_cast<uint8_t*>(preAggrFrag->loadCacheEntry(static_cast<int32_t>(pos)));
+}
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_PreAggregationHTFragCachePublish(cudaRT::PreAggregationHashtableFragment* preAggrFrag, int64_t pos, uint8_t* entry) {
+   preAggrFrag->publishCacheEntry(static_cast<int32_t>(pos), reinterpret_cast<cudaRT::PreAggregationHashtableFragment::Entry*>(entry));
+}
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_PreAggregationHTFragCacheAcquire() {
+   __threadfence_block();
+}
+
+// Warp-local scratch: this warp's direct-mapped slot (Entry*) for `hash`, and its lock token (-1
+// without scratch).
+__device__ LINGODB_DEVICE_RT_KEEP uint8_t* _mlir_ciface_PreAggregationHTFragScratchSlot(cudaRT::PreAggregationHashtableFragment* preAggrFrag, int64_t hash) {
+   return reinterpret_cast<uint8_t*>(preAggrFrag->scratchSlotForHash(static_cast<uint64_t>(hash)));
+}
+__device__ LINGODB_DEVICE_RT_KEEP int64_t _mlir_ciface_PreAggregationHTFragScratchLock(cudaRT::PreAggregationHashtableFragment* preAggrFrag, int64_t hash) {
+   return preAggrFrag->scratchLockForHash(static_cast<uint64_t>(hash));
+}
+// A scratch slot published by another lane of this warp is ordered for the reader by the shuffle
+// that broadcasts the leader's decision; nothing to do (metalRT needs a fence here).
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_PreAggregationHTFragScratchAcquire() {}
+// Claims an empty scratch slot (next: 0 -> 1, "claiming"): 1 for the one winner, which then fills
+// the slot and publishes next = slot; 0 for the others, whose group takes the shared path.
+__device__ LINGODB_DEVICE_RT_KEEP int32_t _mlir_ciface_tryClaimScratchSlot(uint8_t* slotI8) {
+   auto* slot = reinterpret_cast<cudaRT::PreAggregationHashtableFragment::Entry*>(slotI8);
+   return atomicCAS(reinterpret_cast<unsigned long long*>(&slot->next), 0ull, 1ull) == 0ull;
+}
+// Whether `next` is a published slot (an address), not empty (0) or being claimed (1): only those
+// are combined into.
+__device__ LINGODB_DEVICE_RT_KEEP int32_t _mlir_ciface_scratchSlotPublished(uint8_t* next) {
+   return reinterpret_cast<unsigned long long>(next) > 1ull;
+}
+
+// The entry locks by token (a directory position or a scratch lock token, see
+// PreAggregationHashtableFragment::tryLockEntry). Non-blocking; the lowering retries in a
+// warp-uniform loop.
+__device__ LINGODB_DEVICE_RT_KEEP int32_t _mlir_ciface_tryLockPreAggrHTEntry(int64_t token) {
+   return cudaRT::PreAggregationHashtableFragment::tryLockEntry(token);
+}
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_unlockPreAggrHTEntry(int64_t token) {
+   cudaRT::PreAggregationHashtableFragment::unlockEntry(token);
+}
+
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_PreAggregationHTFragMergeIntoLeft(cudaRT::PreAggregationHashtableFragment* lhs, cudaRT::PreAggregationHashtableFragment* rhs) {
+   lhs->append(rhs);
+}
+
+// The merged table's entries (filled by mergeFragmentsToHT): their number, and the i-th, found by
+// walking the chunks (usually one).
+__device__ LINGODB_DEVICE_RT_KEEP int32_t _mlir_ciface_getMergedHTBufferLen(cudaRT::PreAggregationHashtable* ht) {
+   return ht->buffer.getLen();
+}
+__device__ LINGODB_DEVICE_RT_KEEP cudaRT::PreAggregationHashtable::Entry* _mlir_ciface_getMergedHTBufferEntry(cudaRT::PreAggregationHashtable* ht, int32_t idx) {
+   auto& chunks = ht->buffer.getChunks();
+   int32_t remaining = idx;
+   for (int32_t i = 0; i < chunks.size(); i++) {
+      if (remaining < chunks[i].numElements) {
+         return reinterpret_cast<cudaRT::PreAggregationHashtable::Entry**>(chunks[i].ptr)[remaining];
+      }
+      remaining -= chunks[i].numElements;
+   }
+   return nullptr;
+}
 }

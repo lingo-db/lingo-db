@@ -32,6 +32,11 @@ uint8_t* runtime::DeviceMemoryFuncs::createOpenAddressingMultiMap(uint8_t* growi
    return nullptr;
 }
 
+uint8_t* runtime::DeviceMemoryFuncs::initHtFromFragMetadata(uint8_t* fragment) {
+   assert(false);
+   return nullptr;
+}
+
 void runtime::DeviceMemoryFuncs::initGpuColumnBuilderOnCPU(uint8_t* builder, int32_t typeSize, runtime::VarLen32 typeDescr) {
    assert(false);
 }

@@ -6,6 +6,7 @@
 #include "lingodb/runtime/GPU/CUDA/GrowingBuffer.cuh"
 #include "lingodb/runtime/GPU/CUDA/LazyJoinHashtable.cuh"
 #include "lingodb/runtime/GPU/CUDA/OpenAddressingMultiMap.cuh"
+#include "lingodb/runtime/GPU/CUDA/PreAggregationHashTable.cuh"
 #include "lingodb/runtime/GPU/CUDA/ResultTable.cuh"
 #include "lingodb/runtime/GPU/DeviceRTWrapper.h"
 #include "lingodb/runtime/GPU/PooledDeviceMemoryManager.h"
@@ -36,6 +37,13 @@ uint8_t* runtime::DeviceMemoryFuncs::createOpenAddressingMultiMap(uint8_t* growi
    assert(executionContext);
    uint8_t* stream = executionContext->getGPUMemManager().getThreadStream();
    return reinterpret_cast<uint8_t*>(cudaRT::buildOpenAddressingMultiMap(reinterpret_cast<cudaRT::GrowingBuffer*>(growingBuffer), stream, forceBloom));
+}
+
+uint8_t* runtime::DeviceMemoryFuncs::initHtFromFragMetadata(uint8_t* fragment) {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   assert(executionContext);
+   uint8_t* stream = executionContext->getGPUMemManager().getThreadStream();
+   return reinterpret_cast<uint8_t*>(cudaRT::initHtFromFrag(reinterpret_cast<cudaRT::PreAggregationHashtableFragment*>(fragment), stream));
 }
 
 // cudaRT result tables are GpuResultTables (kGpuRowIndexedResultTable); these are metalRT's.

@@ -3,6 +3,7 @@
 #include "FlexibleBuffer.cu"
 #include "LazyJoinHashtable.cu"
 #include "OpenAddressingMultiMap.cu"
+#include "PreAggregationHashTable.cu"
 #include "Properties.cu"
 #include "BumpAllocator.cu"
 #include "ResultTableFinish.cu"
