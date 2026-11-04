@@ -20,6 +20,16 @@
 #include "cuda_bf16.h"
 #include "cuda_fp16.h"
 
+#include <cuda_runtime.h>
+#include <nvPTXCompiler.h>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
 #ifdef MLIR_ENABLE_CUDA_CUSPARSE
 #include "cusparse.h"
 #ifdef MLIR_ENABLE_CUDA_CUSPARSELT
@@ -61,18 +71,31 @@ thread_local static int32_t defaultDevice = 0;
 // per-module copies of them (see PtxCacheEntry::globalsGen).
 static uint64_t g_globalsGeneration = 0;
 void* allocator=nullptr;
+extern "C" MLIR_CUDA_WRAPPERS_EXPORT void mgpu_set_allocator(void*alloc) {
+   allocator= alloc;
+   ++g_globalsGeneration;
+}
 void* bufferSpace=nullptr;
+extern "C" MLIR_CUDA_WRAPPERS_EXPORT void mgpu_set_buffer_space(void*alloc) {
+   bufferSpace= alloc;
+   ++g_globalsGeneration;
+}
 // Device-fixed launch caps. Persistent per-worker local state arrays are sized
 // for these caps, so launches must never exceed them (otherwise a worker-id
 // would index out of bounds). 0 == "unset, no clamp".
 intptr_t launchMaxGrid = 0;
 intptr_t launchMaxBlock = 0;
+extern "C" MLIR_CUDA_WRAPPERS_EXPORT void mgpu_set_launch_caps(intptr_t maxGrid, intptr_t maxBlock) {
+   launchMaxGrid = maxGrid;
+   launchMaxBlock = maxBlock;
+}
 // When set, the NEXT kernel launch(es) use cuLaunchCooperativeKernel so the kernel may call
 // cooperative_groups::this_grid().sync() (used by the work-efficient device sort). The caller
 // (sort lowering) sets it to 1 right before the launch and back to 0 right after, on the same host
 // thread, so it scopes to exactly that launch. Cooperative launch requires every block resident;
 // the sort already launches grid=#SMs, which is co-resident.
 int g_launchCooperative = 0;
+extern "C" MLIR_CUDA_WRAPPERS_EXPORT void mgpu_set_cooperative(int on) { g_launchCooperative = on; }
 
 
 const char *kDebugEnvironmentVariable = "MLIR_CUDA_DEBUG";
@@ -189,6 +212,13 @@ static std::mutex &ptxCacheMutex() {
   static std::mutex m;
   return m;
 }
+// Keyed by a 64-bit content hash rather than the PTX text itself. The key is derived on every
+// runtime module load, and PTX modules are tens of KB: a std::string key meant one strlen pass,
+// a heap allocation + memcpy of the whole PTX, a full re-hash inside unordered_map and a memcmp
+// on match -- ~15us per launch site, which dominated the load once the load itself had become a
+// pure cache lookup. The hash below is a single pass with no allocation. `len` is also stored and
+// compared, so a hash collision degrades to a miss (recompile) rather than the wrong module.
+struct PtxCacheEntry {
   CUmodule module;
   size_t len;
   // Resolved once per module: re-resolving these symbols and re-uploading the pointers on every
@@ -206,6 +236,7 @@ static std::mutex &ptxCacheMutex() {
   // is a ~10us driver symbol lookup and every launch site does exactly one, so doing them up front
   // turns the runtime call into a small map lookup.
   std::unordered_map<std::string, CUfunction> functions;
+};
 
 static std::unordered_map<uint64_t, PtxCacheEntry> &ptxModuleCache() {
   static std::unordered_map<uint64_t, PtxCacheEntry> c;
@@ -409,6 +440,24 @@ static PtxCacheEntry *mgpuLoadOrCompilePtx(const char *ptx, size_t len, int optL
 static const char kPtxTokenPrefix[] = "LINGODB_PTX_CACHE:";
 static constexpr size_t kPtxTokenPrefixLen = sizeof(kPtxTokenPrefix) - 1;
 
+// Compile-time entry point used by the GpuPrecompilePtx MLIR pass to warm the cache before
+// execution. `len` may include a trailing NUL (StringAttr); ptxCacheKey normalizes it away.
+// Returns the cache key, or 0 if compilation failed (the caller then keeps the raw PTX).
+extern "C" MLIR_CUDA_WRAPPERS_EXPORT unsigned long long
+mgpuPrecompilePtx(const char *ptx, size_t len, int optLevel) {
+  PtxCacheEntry *entry = mgpuLoadOrCompilePtx(ptx, len, optLevel);
+  if (!entry) return 0;
+  size_t ptxLen = 0;
+  return ptxCacheKey(ptx, len, ptxLen);
+}
+
+// Formats the token for `key`; returns the number of bytes written (excluding the NUL).
+extern "C" MLIR_CUDA_WRAPPERS_EXPORT int
+mgpuFormatPtxToken(unsigned long long key, char *out, int outSize) {
+  int n = snprintf(out, outSize, "%s%016llx", kPtxTokenPrefix, key);
+  return (n > 0 && n < outSize) ? n : 0;
+}
+
 extern "C" MLIR_CUDA_WRAPPERS_EXPORT CUmodule mgpuModuleLoadJIT(void *data,
                                                                 int optLevel) {
   // data is a null-terminated PTX string (cuModuleLoadDataEx requires it). Pass SIZE_MAX rather
@@ -480,26 +529,38 @@ size_t blockToSmem(int blockSize) {
    auto warps = blockSize/32;
    return warps*perWarp;
 }
+// cuOccupancyMaxPotentialBlockSize is a pure function of (kernel, per-warp shared memory, block
+// limit) but is a ~10us driver call, and the auto-sized launches ran it on every launch (~0.10 ms
+// on SSB q4.1).
+namespace {
+struct OccKey {
    CUfunction fn;
    size_t perWarpSmem;
    int blockLimit;
+};
+struct OccKeyHash {
+   size_t operator()(const OccKey &k) const {
+      return std::hash<const void *>()((const void *) k.fn) ^ (k.perWarpSmem * 1099511628211ull) ^ (static_cast<size_t>(k.blockLimit) << 48);
+   }
+};
 std::unordered_map<OccKey, std::pair<int, int>, OccKeyHash> g_occCache;
 std::mutex g_occMutex;
 // Returns (minGridSize, blockSize); blockLimit 0: no limit.
 std::pair<int, int> occupancyFor(CUfunction fn, size_t perWarpSmem, int blockLimit = 0) {
    OccKey key{fn, perWarpSmem, blockLimit};
-   {
-      std::lock_guard<std::mutex> l(g_occMutex);
-      auto it = g_occCache.find(key);
-      if (it != g_occCache.end()) return it->second;
-   }
+   // Held across the driver call: its callback (blockToSmem) reads the global perWarp.
+   std::lock_guard<std::mutex> l(g_occMutex);
+   auto it = g_occCache.find(key);
+   if (it != g_occCache.end()) return it->second;
    int minGridSize = 0, blockSize = 0;
    perWarp = perWarpSmem;
    CUDA_REPORT_IF_ERROR(cuOccupancyMaxPotentialBlockSize(&minGridSize, &blockSize, fn, blockToSmem, 0, blockLimit));
-   std::lock_guard<std::mutex> l(g_occMutex);
+   // The device runtime's warp collectives need whole warps.
+   if (blockSize >= 32) blockSize -= blockSize % 32;
    g_occCache[key] = {minGridSize, blockSize};
    return {minGridSize, blockSize};
 }
+} // namespace
 extern "C" MLIR_CUDA_WRAPPERS_EXPORT void
 mgpuLaunchKernel(CUfunction function, intptr_t gridX, intptr_t gridY,
                  intptr_t gridZ, intptr_t blockX, intptr_t blockY,
@@ -533,13 +594,14 @@ mgpuLaunchKernel(CUfunction function, intptr_t gridX, intptr_t gridY,
      blockX = launchMaxBlock;
   }
   if (smem > 0) {
-    // Avoid checking driver as it's more expensive than if statement
-    int32_t maxShmem = 0;
-    CUdevice device = getDefaultCuDevice();
-    CUDA_REPORT_IF_ERROR(cuDeviceGet(&device, /*ordinal=*/defaultDevice));
-    CUDA_REPORT_IF_ERROR(cuDeviceGetAttribute(
-        &maxShmem, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-        device));
+    // The device limit does not change: query the driver once, not on every launch.
+    static const int32_t maxShmem = [] {
+      int32_t v = 0;
+      CUdevice device = getDefaultCuDevice();
+      CUDA_REPORT_IF_ERROR(cuDeviceGet(&device, /*ordinal=*/defaultDevice));
+      CUDA_REPORT_IF_ERROR(cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, device));
+      return v;
+    }();
     if (maxShmem < smem) {
       fprintf(stderr,
               "Requested shared memory (%dkb) is larger than maximum allowed "
