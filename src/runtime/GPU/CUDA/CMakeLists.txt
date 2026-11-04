@@ -27,6 +27,7 @@ set(CUDA_DEVICE_RT
         GpuHeap.cu
         RTDeviceFuncsIface.cu
         Sort.cu
+        WindowFuncs.cu
         StringFuncs.cu
         DateFuncs.cu
         MathFuncs.cu

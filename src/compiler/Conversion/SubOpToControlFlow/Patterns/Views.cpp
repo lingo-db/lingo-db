@@ -1,4 +1,5 @@
 // Hash-indexed views, segment-tree views (window frames) and arrays.
+#include "../DeviceFunctions.h"
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -43,10 +44,26 @@ class CreateSegmentTreeViewLowering : public SubOpConversionPattern<subop::Creat
 
       mlir::func::FuncOp initialFn;
       mlir::func::FuncOp combineFn;
-      rewriter.atStartOf(parentModule.getBody(), [&](SubOpRewriter& rewriter) {
-         initialFn = rewriter.create<mlir::func::FuncOp>(parentModule.getLoc(), "segment_tree_initial_fn" + std::to_string(id++), mlir::FunctionType::get(getContext(), TypeRange({ptrType, ptrType}), TypeRange()));
-         combineFn = rewriter.create<mlir::func::FuncOp>(parentModule.getLoc(), "segment_tree_combine_fn" + std::to_string(id++), mlir::FunctionType::get(getContext(), TypeRange({ptrType, ptrType, ptrType}), TypeRange()));
-      });
+      // On the GPU (window frames inside the read-out kernel) the init/combine functions become
+      // device functions and the "view" is just the flat row array -- the lookup evaluates the
+      // frame directly (SegmentTreeNaiveLookup), so no tree is built at all.
+      const bool inKernel = rewriter.emitsDeviceCode();
+      if (inKernel) {
+         rewriter.atStartOf(rewriter.getGPUModule().getBody(), [&](SubOpRewriter& rewriter) {
+            auto* ctxt = rewriter.getContext();
+            initialFn = rewriter.create<mlir::func::FuncOp>(parentModule.getLoc(), "segment_tree_initial_fn" + std::to_string(id++), mlir::FunctionType::get(getContext(), TypeRange({ptrType, ptrType}), TypeRange()));
+            combineFn = rewriter.create<mlir::func::FuncOp>(parentModule.getLoc(), "segment_tree_combine_fn" + std::to_string(id++), mlir::FunctionType::get(getContext(), TypeRange({ptrType, ptrType, ptrType}), TypeRange()));
+            // Indirect-called through SegmentTreeNaiveLookup; keep them out of the kernel.
+            auto noinline = mlir::ArrayAttr::get(ctxt, {mlir::StringAttr::get(ctxt, "noinline")});
+            initialFn->setAttr("passthrough", noinline);
+            combineFn->setAttr("passthrough", noinline);
+         });
+      } else {
+         rewriter.atStartOf(parentModule.getBody(), [&](SubOpRewriter& rewriter) {
+            initialFn = rewriter.create<mlir::func::FuncOp>(parentModule.getLoc(), "segment_tree_initial_fn" + std::to_string(id++), mlir::FunctionType::get(getContext(), TypeRange({ptrType, ptrType}), TypeRange()));
+            combineFn = rewriter.create<mlir::func::FuncOp>(parentModule.getLoc(), "segment_tree_combine_fn" + std::to_string(id++), mlir::FunctionType::get(getContext(), TypeRange({ptrType, ptrType, ptrType}), TypeRange()));
+         });
+      }
       {
          auto* funcBody = new Block;
          funcBody->addArguments(TypeRange({ptrType, ptrType}), {parentModule->getLoc(), parentModule->getLoc()});
@@ -86,6 +103,11 @@ class CreateSegmentTreeViewLowering : public SubOpConversionPattern<subop::Creat
          });
       }
 
+      if (inKernel) {
+         rewriter.inKernelSegmentTrees[adaptor.getSource()] = SubOpRewriter::InKernelSegmentTree{initialFn, combineFn, sourceElementType, viewElementType};
+         rewriter.replaceOp(createOp, adaptor.getSource());
+         return mlir::success();
+      }
       Value initialFnPtr = rewriter.create<mlir::func::ConstantOp>(loc, initialFn.getFunctionType(), SymbolRefAttr::get(rewriter.getStringAttr(initialFn.getSymName())));
       Value combineFnPtr = rewriter.create<mlir::func::ConstantOp>(loc, combineFn.getFunctionType(), SymbolRefAttr::get(rewriter.getStringAttr(combineFn.getSymName())));
       //auto genericBuffer = rt::GrowingBuffer::sort(rewriter, loc)({adaptor.getToSort(), functionPointer})[0];
@@ -210,6 +232,42 @@ class LookupSegmentTreeViewLowering : public SubOpTupleStreamConsumerConversionP
       auto idxLeft = unpackedLeft[0];
       auto idxRight = unpackedRight[0];
       mlir::Value ref;
+      if (rewriter.emitsDeviceCode()) {
+         // Window frame on the GPU: no tree was built (see CreateSegmentTreeViewLowering) --
+         // evaluate rows [from, to] directly with the registered init/combine device functions.
+         assert(rewriter.inKernelSegmentTrees.count(adaptor.getState()) && "in-kernel segment tree not registered");
+         auto& info = rewriter.inKernelSegmentTrees[adaptor.getState()];
+         auto* ctxt = rewriter.getContext();
+         auto i64x4 = mlir::TupleType::get(ctxt, {rewriter.getI64Type(), rewriter.getI64Type(), rewriter.getI64Type(), rewriter.getI64Type()});
+         mlir::Value tmp, cacheState, cacheMeta;
+         rewriter.atStartOf(rewriter.getGPUKernelBody(), [&](SubOpRewriter& rewriter) {
+            ref = rewriter.create<util::AllocaOp>(loc, util::RefType::get(typeConverter->convertType(stateType)), mlir::Value());
+            tmp = rewriter.create<util::AllocaOp>(loc, util::RefType::get(typeConverter->convertType(stateType)), mlir::Value());
+            cacheState = rewriter.create<util::AllocaOp>(loc, util::RefType::get(typeConverter->convertType(stateType)), mlir::Value());
+            cacheMeta = rewriter.create<util::AllocaOp>(loc, util::RefType::get(i64x4), mlir::Value());
+            mlir::Value zero64 = rewriter.create<mlir::arith::ConstantIntOp>(loc, 0, 64);
+            rewriter.create<util::StoreElementOp>(loc, zero64, cacheMeta, 0); // valid = 0
+         });
+         auto i8BufType = util::BufferType::get(ctxt, rewriter.getI8Type());
+         auto lookupFn = deviceFns(rewriter).SegmentTreeNaiveLookup(info.initialFn.getFunctionType(), info.combineFn.getFunctionType());
+         mlir::Value flatI8 = rewriter.create<util::BufferCastOp>(loc, i8BufType, adaptor.getState());
+         mlir::Value fromI64 = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getI64Type(), idxLeft);
+         mlir::Value toI64 = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getI64Type(), idxRight);
+         mlir::Value rowSize = rewriter.create<util::SizeOfOp>(loc, rewriter.getIndexType(), info.sourceElementType);
+         mlir::Value rowSizeI32 = rewriter.create<mlir::arith::IndexCastUIOp>(loc, rewriter.getI32Type(), rowSize);
+         mlir::Value stateSize = rewriter.create<util::SizeOfOp>(loc, rewriter.getIndexType(), typeConverter->convertType(stateType));
+         mlir::Value stateSizeI32 = rewriter.create<mlir::arith::IndexCastUIOp>(loc, rewriter.getI32Type(), stateSize);
+         mlir::Value initPtr = rewriter.create<mlir::func::ConstantOp>(loc, info.initialFn.getFunctionType(), SymbolRefAttr::get(rewriter.getStringAttr(info.initialFn.getSymName())));
+         mlir::Value combinePtr = rewriter.create<mlir::func::ConstantOp>(loc, info.combineFn.getFunctionType(), SymbolRefAttr::get(rewriter.getStringAttr(info.combineFn.getSymName())));
+         mlir::Value refI8 = rewriter.create<util::GenericMemrefCastOp>(loc, rewriter.getI8PtrType(), ref);
+         mlir::Value tmpI8 = rewriter.create<util::GenericMemrefCastOp>(loc, rewriter.getI8PtrType(), tmp);
+         mlir::Value cacheStateI8 = rewriter.create<util::GenericMemrefCastOp>(loc, rewriter.getI8PtrType(), cacheState);
+         mlir::Value cacheMetaI8 = rewriter.create<util::GenericMemrefCastOp>(loc, rewriter.getI8PtrType(), cacheMeta);
+         rewriter.create<mlir::func::CallOp>(loc, lookupFn, mlir::ValueRange{flatI8, fromI64, toI64, rowSizeI32, stateSizeI32, initPtr, combinePtr, refI8, tmpI8, cacheStateI8, cacheMetaI8});
+         mapping.define(lookupOp.getRef(), ref);
+         rewriter.replaceTupleStream(lookupOp, mapping);
+         return;
+      }
       rewriter.atStartOf(&rewriter.getCurrentStreamLoc()->getParentOfType<mlir::func::FuncOp>().getFunctionBody().front(), [&](SubOpRewriter& rewriter) {
          ref = rewriter.create<util::AllocaOp>(lookupOp->getLoc(), util::RefType::get(typeConverter->convertType(stateType)), mlir::Value());
       });

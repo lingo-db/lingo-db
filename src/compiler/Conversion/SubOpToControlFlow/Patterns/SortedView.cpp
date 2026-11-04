@@ -156,6 +156,44 @@ class ScanRefsSortedViewLoweringGPU : public SubOpConversionPattern<subop::ScanR
    }
 };
 
+// In-kernel per-partition sort (window operator with ORDER BY): the group's owning thread
+// flattens its GrowingBuffer and insertion-sorts the rows in place with the compiled
+// comparator. Must be registered BEFORE SortLoweringGPU (which handles whole-buffer,
+// kernel-launching sorts and must keep matching top-level ORDER BY).
+class SortLoweringGPUInKernel : public SubOpConversionPattern<subop::CreateSortedViewOp> {
+   public:
+   using SubOpConversionPattern<subop::CreateSortedViewOp>::SubOpConversionPattern;
+
+   LogicalResult matchAndRewrite(subop::CreateSortedViewOp sortOp, OpAdaptor adaptor, SubOpRewriter& rewriter) const override {
+      if (!rewriter.emitsDeviceCode()) return failure();
+      static size_t id = 0;
+      auto loc = sortOp.getLoc();
+      auto* ctxt = sortOp.getContext();
+      auto bufferType = mlir::cast<subop::BufferType>(sortOp.getToSort().getType());
+      EntryStorageHelper storageHelper(sortOp, bufferType.getMembers(), bufferType.hasLock(), typeConverter);
+      gpu::GPUModuleOp gpuModule = rewriter.getGPUModule();
+      auto cmpFuncType = mlir::FunctionType::get(ctxt, {rewriter.getI8PtrType(), rewriter.getI8PtrType()}, {rewriter.getI1Type()});
+      mlir::func::FuncOp cmpFn;
+      rewriter.atStartOf(gpuModule.getBody(), [&](SubOpRewriter& rewriter) {
+         cmpFn = rewriter.create<mlir::func::FuncOp>(loc, "part_sort_compare_" + std::to_string(id++), cmpFuncType);
+         // Indirect-called through SortFlatSingle; keep it out of the kernel (register pressure).
+         cmpFn->setAttr("passthrough", mlir::ArrayAttr::get(ctxt, {mlir::StringAttr::get(ctxt, "noinline")}));
+      });
+      buildRowCompareBody(rewriter, loc, cmpFn, storageHelper, sortOp.getSortBy(), &sortOp.getRegion().front());
+      // Generic buffer<i8> signatures (shared across row types); cast at the call site.
+      auto flatFn = deviceFns(rewriter).GrowingBufferAsFlat();
+      auto sortFn = deviceFns(rewriter).SortFlatSingle(cmpFuncType);
+      mlir::Value flat = rewriter.create<mlir::func::CallOp>(loc, flatFn, mlir::ValueRange{adaptor.getToSort()}).getResult(0);
+      mlir::Value ts = rewriter.create<util::SizeOfOp>(loc, rewriter.getIndexType(), storageHelper.getStorageType());
+      mlir::Value tsI32 = rewriter.create<mlir::arith::IndexCastUIOp>(loc, rewriter.getI32Type(), ts);
+      mlir::Value cmpPtr = rewriter.create<mlir::func::ConstantOp>(loc, cmpFuncType, SymbolRefAttr::get(rewriter.getStringAttr(cmpFn.getSymName())));
+      rewriter.create<mlir::func::CallOp>(loc, sortFn, mlir::ValueRange{flat, tsI32, cmpPtr});
+      mlir::Value typedFlat = rewriter.create<util::BufferCastOp>(loc, typeConverter->convertType(sortOp.getType()), flat);
+      rewriter.replaceOp(sortOp, typedFlat);
+      return mlir::success();
+   }
+};
+
 class SortLoweringGPU : public SubOpConversionPattern<subop::CreateSortedViewOp> {
    public:
    using SubOpConversionPattern<subop::CreateSortedViewOp>::SubOpConversionPattern;
@@ -265,6 +303,7 @@ void populateSortedViewPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<ScanRefsSortedViewLowering>();
 }
 void populateSortedViewPatternsGPU(PatternRegistrar& patterns) {
+   patterns.add<SortLoweringGPUInKernel>(); // per-partition (window) sort; must precede SortLoweringGPU
    patterns.add<SortLoweringGPU>();
    patterns.add<ScanRefsSortedViewLoweringGPU>();
 }

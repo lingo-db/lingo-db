@@ -108,6 +108,19 @@ class ReduceOpLowering : public SubOpTupleStreamConsumerConversionPattern<subop:
          auto tokenIt = rewriter.preAggrLock.entryLockPositions.find(&reduceOp.getRef().getColumn());
          mlir::Value lockToken;
          if (rewriter.inGPUStep() && tokenIt != rewriter.preAggrLock.entryLockPositions.end()) lockToken = tokenIt->second;
+         // A reduce whose members are all nested STATES (the window operator's per-group
+         // GrowingBuffer) appends through an already thread-safe buffer insert and never
+         // changes the stored pointer -- it needs NO entry lock. Taking one here also
+         // DEADLOCKS full-outer-join windows: the join's second physical channel (a whole
+         // second lookup+reduce with its own lock) is emitted inside the first reduce's
+         // region, so two bits of the per-block lock bitmap are held NESTED -- a same-bit
+         // collision spins on itself forever (TPC-DS q51).
+         bool allStateMembers = !reduceOp.getMembers().empty();
+         for (auto member : reduceOp.getMembers()) {
+            allStateMembers &= mlir::isa<subop::State>(mlir::cast<subop::MemberAttr>(member).getMember().internal->type);
+         }
+         if (allStateMembers) lockToken = mlir::Value();
+
          // GPU contended path (a registered lock token): the combine runs as the critical section of
          // a non-blocking try-lock retry loop (buildTryLockRetryLoop). A blocking spin deadlocks when
          // several lanes of one lock-step warp target the same entry (a hot group key, e.g. TPC-H

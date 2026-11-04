@@ -275,6 +275,8 @@ class NestedMapLowering : public SubOpTupleStreamConsumerConversionPattern<subop
       for (auto [i, b] : llvm::zip(nestedExecutionGroup.getInputs(), nestedExecutionGroup.getRegion().front().getArguments())) {
          outerMapping.map(b, rewriter.getMapped(i));
       }
+      const bool wasInNestedMapBody = rewriter.inNestedMapBody;
+      rewriter.inNestedMapBody = true;
       for (auto& op : nestedExecutionGroup.getRegion().front().getOperations()) {
          if (auto step = mlir::dyn_cast_or_null<subop::ExecutionStepOp>(&op)) {
             auto guard = rewriter.nest(outerMapping, step);
@@ -299,6 +301,7 @@ class NestedMapLowering : public SubOpTupleStreamConsumerConversionPattern<subop
             }
          }
       }
+      rewriter.inNestedMapBody = wasInNestedMapBody;
       rewriter.eraseOp(nestedMapOp);
    }
 };

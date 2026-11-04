@@ -75,9 +75,13 @@ class DeviceFunctions {
    mlir::func::FuncOp getMergedHTBufferLen() { return get("getMergedHTBufferLen", {ptr()}, {i32()}); }
    mlir::func::FuncOp getMergedHTBufferEntry() { return get("getMergedHTBufferEntry", {ptr(), i32()}, {ptr()}); }
    mlir::func::FuncOp mergeFragmentsToHT(mlir::Type eqFnType, mlir::Type combineFnType) { return get("mergeFragmentsToHT", {llvmPtr(), llvmPtr(), eqFnType, combineFnType}, {}); }
+
+   // --- growing buffers ---
    mlir::func::FuncOp GrowingBufferCreate() { return get("GrowingBufferCreate", {i32(), i32()}, {ptr()}); }
    mlir::func::FuncOp GrowingBufferConstruct() { return get("GrowingBufferConstruct", {ptr(), i32(), i32()}, {}); }
    mlir::func::FuncOp GrowingBufferInsertWarp() { return get("GrowingBufferInsertWarp", {ptr()}, {ptr()}); }
+   mlir::func::FuncOp GrowingBufferInsertSingle() { return get("GrowingBufferInsertSingle", {ptr()}, {ptr()}); }
+   mlir::func::FuncOp GrowingBufferAsFlat() { return get("GrowingBufferAsFlat", {ptr()}, {flatBuffer()}); }
    mlir::func::FuncOp GrowingBufferMergeIntoLeft() { return get("GrowingBufferMergeIntoLeft", {ptr(), ptr()}, {}); }
    mlir::func::FuncOp GrowingBufferMergeBuffers() { return get("GrowingBufferMergeBuffers", {ptr(), ptr()}, {}); }
    mlir::func::FuncOp growingBufferNumChunks() { return get("growingBufferNumChunks", {ptr()}, {i32()}); }
@@ -105,6 +109,8 @@ class DeviceFunctions {
    mlir::func::FuncOp sortTiles(mlir::Type cmpFnType) { return get("sortTiles", {ptr(), i32(), i32(), cmpFnType}, {}); }
    mlir::func::FuncOp HeapSortTiles(mlir::Type cmpFnType) { return get("HeapSortTiles", {ptr(), ptr(), cmpFnType}, {}); }
    mlir::func::FuncOp sortMergeRows(mlir::Type cmpFnType) { return get("sortMergeRows", {ptr(), ptr(), i32(), i32(), i32(), cmpFnType}, {}); }
+   mlir::func::FuncOp SortFlatSingle(mlir::Type cmpFnType) { return get("SortFlatSingle", {flatBuffer(), i32(), cmpFnType}, {}); }
+   mlir::func::FuncOp SegmentTreeNaiveLookup(mlir::Type initialFnType, mlir::Type combineFnType) { return get("SegmentTreeNaiveLookup", {flatBuffer(), i64(), i64(), i32(), i32(), initialFnType, combineFnType, ptr(), ptr(), ptr(), ptr()}, {}); }
 
    // --- result tables ---
    mlir::func::FuncOp lockGpuResultRow() { return get("lockGpuResultRow", {ptr()}, {}); }

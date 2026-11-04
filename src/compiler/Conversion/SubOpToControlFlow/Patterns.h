@@ -69,13 +69,19 @@ class PatternRegistrar {
    void add() { patterns.insertPattern<PatternT>(typeConverter, ctxt); }
 };
 
-// One pattern list per target and file in Patterns/.
+// One pair of pattern lists per file in Patterns/. A pattern used by both targets is listed in both.
 //
 // REGISTRATION ORDER IS LOAD-BEARING: SubOpRewriter::rewrite takes the FIRST pattern whose match
 // succeeds. Most patterns discriminate on the state type they lower and so are mutually exclusive,
-// but the catch-alls (they match unconditionally) must come last: DefaultGatherOpLowering and
-// ScatterOpLowering in TupleStream, ReduceOpLowering in ReduceLock. getCPUPatternList()
-// (SubOpToControlFlow.cpp) calls the files in an order that guarantees this.
+// but two things depend on the order within and across these lists:
+//   - the catch-alls (they match unconditionally) must come last: DefaultGatherOpLowering and
+//     ScatterOpLowering in TupleStream, ReduceOpLowering in ReduceLock. getCPUPatternList() and
+//     getGPUPatternList() (SubOpToControlFlow.cpp) call the files in an order that guarantees this.
+//   - in the GPU list of ContinuousView, ScanRefsContinuousViewLoweringGPU must stay ABOVE
+//     ScanRefsContinuousViewLowering: both accept a ContinuousViewType scan, the GPU one refining
+//     the other.
+//   - in the GPU list of SortedView, SortLoweringGPUInKernel must stay ABOVE SortLoweringGPU: both
+//     accept a create_sorted_view, the in-kernel one taking the per-partition (window) sorts.
 // Whether every tuple of `stream` reaches one materialize into a result table, unfiltered: only
 // gathers, maps and renamings in between. A sorted read-out then writes row i at index i.
 bool feedsResultTableOneToOne(mlir::Value stream);
@@ -104,6 +110,7 @@ void populateSortedViewPatternsGPU(PatternRegistrar& patterns);
 void populateViewsPatternsCPU(PatternRegistrar& patterns);
 void populateViewsPatternsGPU(PatternRegistrar& patterns);
 void populateContinuousViewPatternsCPU(PatternRegistrar& patterns);
+void populateContinuousViewPatternsGPU(PatternRegistrar& patterns);
 void populateHeapPatternsCPU(PatternRegistrar& patterns);
 void populateHeapPatternsGPU(PatternRegistrar& patterns);
 void populatePreAggregationPatternsCPU(PatternRegistrar& patterns);

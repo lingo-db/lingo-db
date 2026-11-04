@@ -37,7 +37,19 @@ class CreateBufferLowering : public SubOpConversionPattern<subop::GenericCreateO
       Value initialCapacity = rewriter.create<arith::ConstantIndexOp>(loc, createOp->hasAttr("initial_capacity") ? mlir::cast<mlir::IntegerAttr>(createOp->getAttr("initial_capacity")).getInt() : kDefaultBufferCapacity);
       auto typeSize = rewriter.create<util::SizeOfOp>(loc, rewriter.getIndexType(), elementType);
       mlir::Value vector;
+      // A window operator's per-partition buffer is created INSIDE the lookup_or_insert init
+      // region (one buffer per hash-table group). During that nested inline the op has no
+      // func::FuncOp ancestor yet, so nothing can be hoisted to the function entry. On the GPU
+      // this create runs inside the kernel: allocate + construct the GrowingBuffer on the device.
       auto parentFunc = createOp->getParentOfType<mlir::func::FuncOp>();
+      if (rewriter.emitsDeviceCode()) {
+         auto createFn = deviceFns(rewriter).GrowingBufferCreate();
+         Value capI32 = rewriter.create<mlir::arith::IndexCastUIOp>(loc, rewriter.getI32Type(), initialCapacity);
+         Value typeSizeI32 = rewriter.create<mlir::arith::IndexCastUIOp>(loc, rewriter.getI32Type(), typeSize);
+         vector = rewriter.create<mlir::func::CallOp>(loc, createFn, mlir::ValueRange{capI32, typeSizeI32}).getResult(0);
+         rewriter.replaceOp(createOp, vector);
+         return mlir::success();
+      }
       auto atFuncEntryOrHere = [&](const std::function<void(SubOpRewriter&)>& fn) {
          if (parentFunc) {
             rewriter.atStartOf(&parentFunc.getBody().front(), fn);
@@ -160,7 +172,22 @@ class MaterializeVectorLowering : public SubOpTupleStreamConsumerConversionPatte
       mlir::Value ref;
       EntryStorageHelper storageHelper(materializeOp, bufferType.getMembers(), bufferType.hasLock(), typeConverter);
       if (rewriter.emitsDeviceCode()) {
-         mlir::func::FuncOp insertDeviceFunc = deviceFns(rewriter).GrowingBufferInsertWarp();
+         // Warp-cooperative insert requires all active lanes to target the SAME buffer. That
+         // holds exactly when the buffer enters from OUTSIDE the kernel, i.e. it is an argument
+         // of the enclosing execution step: a global buffer is one object for every lane, and a
+         // kernel-local one is replicated per warp/block and so is still uniform within a warp.
+         // A buffer produced inside the step body -- the window operator's per-group buffer,
+         // loaded from the group's hash-table entry -- differs per lane, so each thread must
+         // append its row individually.
+         //
+         // Do NOT test the state's TYPE for KernelLocalType here: ExecutionStepOp always unwraps
+         // ThreadLocal/KernelLocal wrappers when binding its block arguments (see the isThreadLocal
+         // handling in ExecutionStepOp), so inside the body a kernel-local buffer is
+         // indistinguishable by type from a global one and the test is dead -- it silently
+         // demoted EVERY buffer materialize to the per-thread path (TPC-H q21: 10.4 -> 18.9ms).
+         auto stateArg = mlir::dyn_cast<mlir::BlockArgument>(materializeOp.getState());
+         bool warpUniform = stateArg && mlir::isa<subop::ExecutionStepOp>(stateArg.getOwner()->getParentOp());
+         mlir::func::FuncOp insertDeviceFunc = (warpUniform ? deviceFns(rewriter).GrowingBufferInsertWarp() : deviceFns(rewriter).GrowingBufferInsertSingle());
          ref = rewriter.create<mlir::func::CallOp>(loc, insertDeviceFunc, mlir::ValueRange{adaptor.getState()}).getResult(0);
       } else {
          ref = rt::GrowingBuffer::insert(rewriter, materializeOp->getLoc())({adaptor.getState()})[0];

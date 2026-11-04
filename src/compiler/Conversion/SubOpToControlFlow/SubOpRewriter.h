@@ -44,6 +44,18 @@ class SubOpRewriter {
    util::RefType barePtrType;
 
    public:
+   // In-kernel segment-tree views (window frames on the GPU): CreateSegmentTreeViewLowering
+   // (writer) registers the compiled init/combine device functions, keyed by the lowered
+   // source-view value; LookupSegmentTreeViewLowering (reader) evaluates the frame with a naive
+   // per-thread loop. Both in Patterns/Views.cpp.
+   struct InKernelSegmentTree {
+      mlir::func::FuncOp initialFn;
+      mlir::func::FuncOp combineFn;
+      mlir::Type sourceElementType;
+      mlir::Type viewElementType;
+   };
+   llvm::DenseMap<mlir::Value, InKernelSegmentTree> inKernelSegmentTrees;
+
    // ---------------------------------------------------------------------------------------
    // Scheduling of the code currently being emitted. Set by the pattern that opens such a
    // region for the patterns lowered inside it, and restored when it closes.

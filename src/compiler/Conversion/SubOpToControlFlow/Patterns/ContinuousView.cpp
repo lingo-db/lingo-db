@@ -1,4 +1,5 @@
 // Continuous views and their references: create, scan, gather/scatter/reduce, begin/end/offset.
+#include "../DeviceFunctions.h"
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -15,6 +16,20 @@ class ScanRefsContinuousViewLowering : public SubOpConversionPattern<subop::Scan
       auto loc = scanOp->getLoc();
       auto bufferType = mlir::cast<util::BufferType>(adaptor.getState().getType());
       mlir::Value typeSize = rewriter.create<util::SizeOfOp>(scanOp->getLoc(), rewriter.getIndexType(), typeConverter->convertType(bufferType.getT()));
+      if (rewriter.emitsDeviceCode()) {
+         // In-kernel (window operator): the per-group view is scanned sequentially by the
+         // group's owning thread -- a plain loop, no host iteration callback.
+         auto start = rewriter.create<mlir::arith::ConstantIndexOp>(loc, 0);
+         auto end = rewriter.create<util::BufferGetLen>(loc, rewriter.getIndexType(), adaptor.getState());
+         auto c1 = rewriter.create<mlir::arith::ConstantIndexOp>(loc, 1);
+         auto forOp = rewriter.create<mlir::scf::ForOp>(loc, start, end, c1, mlir::ValueRange{});
+         rewriter.atStartOf(forOp.getBody(), [&](SubOpRewriter& rewriter) {
+            auto pair = rewriter.create<util::PackOp>(loc, mlir::ValueRange{forOp.getInductionVar(), adaptor.getState()});
+            mapping.define(scanOp.getRef(), pair);
+            rewriter.replaceTupleStream(scanOp, mapping);
+         });
+         return mlir::success();
+      }
 
       auto* ctxt = rewriter.getContext();
       ModuleOp parentModule = typeSize.getDefiningOp()->getParentOfType<ModuleOp>();
@@ -202,6 +217,17 @@ class CreateContinuousViewLowering : public SubOpConversionPattern<subop::Create
       }
       auto bufferType = mlir::dyn_cast<subop::BufferType>(createOp.getSource().getType());
       if (!bufferType) return failure();
+      if (rewriter.emitsDeviceCode()) {
+         // In-kernel (window operator): flatten the per-group device GrowingBuffer into a
+         // contiguous row array; the result already carries util.buffer's (ptr,len) encoding.
+         // Declared with the generic buffer<i8> type (one query may flatten views of several
+         // row types); cast to the concrete view type at the call site.
+         auto flatFn = deviceFns(rewriter).GrowingBufferAsFlat();
+         mlir::Value flat = rewriter.create<mlir::func::CallOp>(createOp->getLoc(), flatFn, mlir::ValueRange{adaptor.getSource()}).getResult(0);
+         flat = rewriter.create<util::BufferCastOp>(createOp->getLoc(), typeConverter->convertType(createOp.getType()), flat);
+         rewriter.replaceOp(createOp, flat);
+         return success();
+      }
       auto genericBuffer = rt::GrowingBuffer::asContinuous(rewriter, createOp->getLoc())({adaptor.getSource()})[0];
       rewriter.replaceOpWithNewOp<util::BufferCastOp>(createOp, typeConverter->convertType(createOp.getType()), genericBuffer);
       return success();
@@ -290,6 +316,66 @@ class OffsetReferenceByLowering : public SubOpTupleStreamConsumerConversionPatte
    }
 };
 
+// Top-level GPU scan of a continuous view (window operator WITHOUT partition-by: the whole
+// stream is one partition, materialized+sorted at step level). Mirrors the single-warp
+// sorted-view scan -- one warp strides the device-resident flat buffer in lane order, which
+// the rank-ordered appenders turn into the correct global order -- but defines the
+// CONTINUOUS-VIEW pair ref (index, buffer) that the frame/rank arithmetic
+// (GetBegin/GetEnd/EntriesBetween/OffsetReferenceBy/ContinuousRefGather) consumes.
+class ScanRefsContinuousViewLoweringGPU : public SubOpConversionPattern<subop::ScanRefsOp> {
+   public:
+   using SubOpConversionPattern<subop::ScanRefsOp>::SubOpConversionPattern;
+
+   LogicalResult matchAndRewrite(subop::ScanRefsOp scanOp, OpAdaptor adaptor, SubOpRewriter& rewriter) const override {
+      if (!mlir::isa<subop::ContinuousViewType>(scanOp.getState().getType())) return failure();
+      // Nested (per-group) view scans run inside an existing kernel and are handled by the
+      // in-kernel branch of ScanRefsContinuousViewLowering; this pattern builds the kernel
+      // for a step DRIVEN by the view scan.
+      if (rewriter.emitsDeviceCode() || rewriter.isKernelFinalized()) return failure();
+      auto loc = scanOp->getLoc();
+
+      rewriter.inGPUKernelBody([&](SubOpRewriter& rewriter) {
+         rewriter.loadGPUStepContext(loc, typeConverter);
+         mlir::Value buffer = rewriter.getMapped(scanOp.getState());
+         // Single-warp strided iteration (lane l handles rows l, l+32, ...): the appenders are
+         // warp-cooperative and rank-ordered, so one warp preserves the sorted order. More than
+         // one warp would permute the result through the global slot lock.
+         mlir::Value start = rewriter.create<mlir::gpu::ThreadIdOp>(loc, mlir::gpu::Dimension::x);
+         mlir::Value stride = rewriter.create<mlir::gpu::BlockDimOp>(loc, mlir::gpu::Dimension::x);
+         auto end = rewriter.create<util::BufferGetLen>(loc, rewriter.getIndexType(), buffer);
+         auto forOp = rewriter.create<mlir::scf::ForOp>(loc, start, end, stride, mlir::ValueRange{});
+         rewriter.atStartOf(forOp.getBody(), [&](SubOpRewriter& rewriter) {
+            auto pair = rewriter.create<util::PackOp>(loc, mlir::ValueRange{forOp.getInductionVar(), buffer});
+            ColumnMapping mapping;
+            mapping.define(scanOp.getRef(), pair);
+            rewriter.replaceTupleStream(scanOp, mapping);
+         });
+      });
+
+      // [Wrapper zone] one-warp kernel launch + sync (same shape as the sorted-view scan)
+      mlir::gpu::GPUFuncOp kernel = rewriter.finalizeGPUKernel();
+      auto wrapper = rewriter.getGPUStepWrapper();
+      rewriter.atGPUStepLaunch(loc, [&](SubOpRewriter::GPUStepLaunch& launch) {
+         std::vector<mlir::Value> kernelArgs = launch.kernelArgs;
+         kernelArgs.push_back(launch.contextPtr);
+         const auto blk = mlir::gpu::KernelDim3{.x = launch.blockDimX, .y = launch.one, .z = launch.one};
+         const auto grd = mlir::gpu::KernelDim3{.x = launch.gridDimX, .y = launch.one, .z = launch.one};
+         rewriter.launchGPUKernelAndWait(loc, kernel, rewriter.getGPUKernelFunc().getName(), grd, blk, 0, kernelArgs, launch.stream);
+      });
+
+      // [Main zone] pack the view into the GPU step context and call the wrapper (1 block x 1 warp)
+      mlir::Value gpuContextPtr = rewriter.storeStepRequirementsGPU();
+      mlir::Value gpuContextI8 = rewriter.create<util::GenericMemrefCastOp>(loc, rewriter.getI8PtrType(), gpuContextPtr);
+      mlir::Value streamI8 = rt::DeviceMemoryFuncs::getThreadStream(rewriter, loc)({})[0];
+      mlir::Value gridOne = rewriter.create<arith::ConstantIntOp>(loc, 1, 32);
+      mlir::Value blockWarp = rewriter.create<arith::ConstantIntOp>(loc, 32, 32);
+      mlir::Value nullBatch = rewriter.create<util::InvalidRefOp>(loc, rewriter.getI8PtrType());
+      mlir::Value zeroI32 = rewriter.create<arith::ConstantIntOp>(loc, 0, 32);
+      rewriter.create<mlir::func::CallOp>(loc, wrapper, mlir::ValueRange{nullBatch, zeroI32, gpuContextI8, gridOne, blockWarp, streamI8});
+      return success();
+   }
+};
+
 void populateContinuousViewPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<CreateContinuousViewLowering>();
    patterns.add<ScanRefsContinuousViewLowering>();
@@ -302,4 +388,18 @@ void populateContinuousViewPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<GetEndLowering>();
    patterns.add<EntriesBetweenLowering>();
 }
+void populateContinuousViewPatternsGPU(PatternRegistrar& patterns) {
+   patterns.add<CreateContinuousViewLowering>();
+   patterns.add<ScanRefsContinuousViewLoweringGPU>(); // top-level (kernel-building); must precede the host/in-kernel pattern
+   patterns.add<ScanRefsContinuousViewLowering>();
+   patterns.add<ContinuousRefGatherOpLowering>();
+   patterns.add<ContinuousRefScatterOpLowering>();
+   patterns.add<ReduceContinuousRefLowering>();
+   patterns.add<ReduceContinuousRefAtomicLowering>();
+   patterns.add<OffsetReferenceByLowering>();
+   patterns.add<GetBeginLowering>();
+   patterns.add<GetEndLowering>();
+   patterns.add<EntriesBetweenLowering>();
+}
+
 } // namespace lingodb::compiler::subop_to_cf
