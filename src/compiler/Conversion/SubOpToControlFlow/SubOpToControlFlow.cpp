@@ -6,6 +6,7 @@ using namespace mlir;
 
 namespace lingodb::compiler::subop_to_cf {
 bool EntryStorageHelper::compressionEnabled = true;
+bool EntryStorageHelper::gpuEntryLocks = false;
 } // namespace lingodb::compiler::subop_to_cf
 
 using namespace lingodb::compiler::subop_to_cf;
@@ -422,6 +423,9 @@ std::unique_ptr<mlir::Pass> subop::createLowerSubOpPass() {
 }
 void subop::setCompressionEnabled(bool compressionEnabled) {
    EntryStorageHelper::compressionEnabled = compressionEnabled;
+}
+void subop::setGPUEntryLocks(bool gpuEntryLocks) {
+   EntryStorageHelper::gpuEntryLocks = gpuEntryLocks;
 }
 void subop::createLowerSubOpPipeline(mlir::OpPassManager& pm) {
    pm.addPass(subop::createFoldColumnsPass());

@@ -22,6 +22,8 @@ class EntryStorageHelper {
 
    public:
    static bool compressionEnabled;
+   // GPU lowering: per-entry locks are i32 words (see the constructor); the host lock is one byte.
+   static bool gpuEntryLocks;
    EntryStorageHelper(mlir::Operation* op, subop::StateMembersAttr members, bool withLock, mlir::TypeConverter* typeConverter, llvm::SmallVector<mlir::Type> preTypes = {}) : op(op), members(members), withLock(withLock) {
       auto& memberManager = members.getContext()->getLoadedDialect<subop::SubOperatorDialect>()->getMemberManager();
       llvm::SmallVector<mlir::Type> types;
@@ -76,7 +78,10 @@ class EntryStorageHelper {
          types[nullBitSetPos] = nullBitsetType;
       }
       if (withLock) {
-         auto lockType = mlir::IntegerType::get(members.getContext(), 8);
+         // GPU: i32 (not i8): the per-entry lock is acquired with a 32-bit atomicCAS
+         // (device acquireEntryLock), which requires a 4-byte aligned word. The host
+         // EntryLock (std::atomic_flag, 1 byte) still fits inside this slot.
+         auto lockType = mlir::IntegerType::get(members.getContext(), gpuEntryLocks ? 32 : 8);
          types.push_back(lockType);
       }
       storageType = mlir::TupleType::get(members.getContext(), types);

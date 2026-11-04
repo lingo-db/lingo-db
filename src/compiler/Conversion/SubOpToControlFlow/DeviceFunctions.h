@@ -42,6 +42,8 @@ class DeviceFunctions {
 
    // --- locks and atomics ---
    mlir::func::FuncOp initEntryLock() { return get("initEntryLock", {ptr()}, {}); }
+   mlir::func::FuncOp tryAcquireEntryLock() { return get("tryAcquireEntryLock", {ptr()}, {i32()}); }
+   mlir::func::FuncOp releaseEntryLock() { return get("releaseEntryLock", {ptr()}, {}); }
    mlir::func::FuncOp atomicMaxU64() { return get("atomicMaxU64", {ptr(), i64()}, {}); }
    // Pre-aggregation entry locks, addressed by an opaque i64 token: a dedup-directory position
    // (shared path) or what PreAggregationHTFragScratchLock returned (scratch tier). The runtime

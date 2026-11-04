@@ -180,6 +180,7 @@ class SubOpLoweringStep : public LoweringStep {
       addLingoDBInstrumentation(lowerSubOpPm, getSerializationState());
 
       subop::setCompressionEnabled(enabledPasses.contains("Compression"));
+      subop::setGPUEntryLocks(withGPU);
       lowerSubOpPm.addPass(subop::createLowerSubOpPass());
       if (cleanupAfterSubOp.getValue()) {
          lowerSubOpPm.addPass(lingodb::compiler::createCanonicalizerPass());
@@ -485,6 +486,8 @@ std::unique_ptr<QueryExecutionConfig> createQueryExecutionConfig(execution::Exec
       plannerOptions.indexJoins = false; // the persistent hash indices stay on the host
       plannerOptions.markSingleMatchJoins = true;
       plannerOptions.markSelectiveProbes = true;
+      // LINGODB_DISABLE_GROUPJOIN: plain joins and aggregations instead, to compare against.
+      plannerOptions.groupJoins = std::getenv("LINGODB_DISABLE_GROUPJOIN") == nullptr;
    }
    config->queryOptimizer = std::make_unique<DefaultQueryOptimizer>(plannerOptions);
    config->loweringSteps.emplace_back(std::make_unique<RelAlgLoweringStep>(plannerOptions));

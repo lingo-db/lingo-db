@@ -11,6 +11,8 @@ namespace subop {
 // lowering (execution::SubOpLoweringStep).
 constexpr const char* gpuTableScansAttrName = "lingodb.gpu_table_scans";
 void setCompressionEnabled(bool compressionEnabled);
+// Lower the per-entry locks as the 32-bit words the GPU lock functions need (GPU mode).
+void setGPUEntryLocks(bool gpuEntryLocks);
 std::unique_ptr<mlir::Pass> createLowerSubOpPass();
 void registerSubOpToControlFlowConversionPasses();
 void createLowerSubOpPipeline(mlir::OpPassManager& pm);
