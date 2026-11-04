@@ -57,6 +57,8 @@ function(lingodb_gpu_backend_targets)
             ArrowFuncs.metal
             StringFuncs.metal
             DateFuncs.metal
+            GpuHeap.metal
+            Sort.metal
     )
     set(METAL_RT_AIR_FILES "")
     foreach (METAL_SRC ${METAL_RT_SOURCES})

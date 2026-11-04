@@ -17,6 +17,7 @@ struct KernelLaunch {
    MTL::ComputePipelineState* pipeline;
 };
 } // namespace
+
 void runtime::DeviceMemoryFuncs::setCooperativeLaunch(int on) { g_launchCooperative = on; }
 
 void* runtime::MetalKernelLaunch::beginKernelLaunch(const char* kernelName) {

@@ -105,6 +105,7 @@ class DeviceFunctions {
 
    // --- sorting and window frames ---
    mlir::func::FuncOp sortGrowingBufferCoop(mlir::Type cmpFnType) { return get("sortGrowingBufferCoop", {ptr(), cmpFnType, ptr(), ptr()}, {}); }
+   // The cooperative row sort's phases, for a target without kGpuGridSync (GpuRowSort.h).
    mlir::func::FuncOp sortFlattenSegments() { return get("sortFlattenSegments", {ptr(), ptr()}, {}); }
    mlir::func::FuncOp sortTiles(mlir::Type cmpFnType) { return get("sortTiles", {ptr(), i32(), i32(), cmpFnType}, {}); }
    mlir::func::FuncOp HeapSortTiles(mlir::Type cmpFnType) { return get("HeapSortTiles", {ptr(), ptr(), cmpFnType}, {}); }
