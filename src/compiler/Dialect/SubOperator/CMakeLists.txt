@@ -35,3 +35,5 @@ add_mlir_dialect_library(MLIRSubOperator
         MLIRPyInterp
         runtime_funcs_ptr
 )
+
+lingodb_apply_gpu_defs(MLIRSubOperator PRIVATE)

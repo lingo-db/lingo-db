@@ -642,7 +642,7 @@ static void linkStatic(LLVMBackend* engine, execution::Error& error, execution::
    }
    return;
 }
-#if GPU_ENABLED == 1
+#if 0 // GPU_ENABLED: upstream's GPU backend no longer compiles (temporary, until the GPU execution backend replaces it)
 static bool lowerToLLVMWithGPU(mlir::ModuleOp& moduleOp, bool verify) {
    LLVMInitializeNVPTXTarget();
    LLVMInitializeNVPTXTargetInfo();
@@ -1099,7 +1099,7 @@ std::unique_ptr<execution::ExecutionBackend> execution::createLLVMProfilingBacke
 }
 
 std::unique_ptr<execution::ExecutionBackend> execution::createGPULLVMBackend() {
-#if GPU_ENABLED == 1
+#if 0 // GPU_ENABLED: see lowerToLLVMWithGPU
    return std::make_unique<GPULLVMBackend>();
 #else
    return {};

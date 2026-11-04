@@ -39,3 +39,5 @@ add_mlir_dialect_library(MLIRRelAlg
         MLIRIR
         MLIRCompilerHelper
 )
+
+lingodb_apply_gpu_defs(MLIRRelAlg PRIVATE)

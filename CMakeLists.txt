@@ -50,6 +50,95 @@ endif ()
 # Never combine Arrow and ArrowCompute from different releases.
 find_package(ArrowCompute ${ARROW_VERSION} EXACT CONFIG REQUIRED)
 option(ENABLE_GPU_BACKEND "enable GPU backend" OFF)
+# Which vendor the GPU backend targets. The device sources under runtime/GPU/CUDA
+# are shared: they are written in CUDA spelling and compiled either by a real CUDA
+# toolchain, or as HIP via the gpu_rt_compat.h alias shim. Everything vendor-specific
+# (which language CMake enables, which MLIR target libs get linked, NVVM vs ROCDL in
+# the JIT pipeline, sm_NN vs gfxNNN, the 32- vs 64-lane warp width the compiler
+# partitions by) keys off LINGODB_GPU_TARGET / the LINGODB_GPU_CUDA define.
+#
+# AUTO picks HIP when a ROCm install is visible, else CUDA.
+#
+# Any other target is a GPU backend that brings its own device runtime and execution backend. It
+# describes itself in cmake/GpuBackend<TARGET>.cmake, which is included here and sets:
+#   LINGODB_GPU_DEFS                       - the GPU defines (GPU_ENABLED=1, CUDA_GPU_ENABLED=0, ...)
+#   LINGODB_GPU_BACKEND_RUNTIME_SOURCES    - host sources added to the GPU runtime library
+#   LINGODB_GPU_BACKEND_RUNTIME_LIBS       - libraries the GPU runtime library links
+#   LINGODB_GPU_BACKEND_EXECUTION_SOURCES  - sources added to the execution library (runner),
+#                                            among them its createGPUBackend()
+#   LINGODB_GPU_BACKEND_RT_HEADERS         - its host runtime headers (relative to include/lingodb/runtime)
+#                                            whose functions generated code calls (gen_rt_def); it
+#                                            implements every DeviceMemoryFuncs (GPU/DeviceRTWrapper.h)
+#   LINGODB_GPU_BACKEND_LOWERING_SOURCES   - sources added to the SubOp lowering, among them its
+#                                            populateBackendPatternsGPU (SubOpToControlFlow/Patterns.h)
+#   LINGODB_GPU_BACKEND_MLIR_LIBS          - MLIR libraries the compiler links
+#   LINGODB_GPU_BACKEND_DEPENDENCIES       - targets the GPU runtime and runner depend on
+# and may define lingodb_gpu_backend_targets(), called once all libraries exist (for the backend's
+# own tools or build steps).
+set(LINGODB_GPU_TARGET "AUTO" CACHE STRING "GPU vendor for the GPU backend: AUTO, CUDA, HIP, or a backend with a cmake/GpuBackend<TARGET>.cmake")
+set_property(CACHE LINGODB_GPU_TARGET PROPERTY STRINGS "AUTO;CUDA;HIP")
+if (ENABLE_GPU_BACKEND)
+    if (LINGODB_GPU_TARGET STREQUAL "AUTO")
+        if (DEFINED ENV{ROCM_PATH})
+            set(_rocm_probe "$ENV{ROCM_PATH}")
+        else ()
+            set(_rocm_probe "/opt/rocm")
+        endif ()
+        if (IS_DIRECTORY "${_rocm_probe}")
+            set(LINGODB_GPU_TARGET "HIP")
+        else ()
+            set(LINGODB_GPU_TARGET "CUDA")
+        endif ()
+        message(STATUS "LINGODB_GPU_TARGET=AUTO resolved to ${LINGODB_GPU_TARGET}")
+    endif ()
+
+    if (LINGODB_GPU_TARGET STREQUAL "CUDA")
+        enable_language(CUDA)
+        # Selects the CUDA side of gpu_rt_compat.h (real cuda_runtime.h, 32-lane
+        # masks) and of every `#ifdef LINGODB_GPU_CUDA` in the host sources. Global
+        # rather than per-target: the compiler-side warp partitioning in
+        # SubOpToControlFlow.cpp has to agree with the device runtime, and it lives
+        # in a different subdirectory than the GPU code.
+        add_compile_definitions(LINGODB_GPU_CUDA=1)
+    elseif (LINGODB_GPU_TARGET STREQUAL "HIP")
+        # AMD/ROCm target: the GPU device sources are compiled as HIP.
+        enable_language(HIP)
+    elseif (EXISTS "${PROJECT_SOURCE_DIR}/cmake/GpuBackend${LINGODB_GPU_TARGET}.cmake")
+        include("${PROJECT_SOURCE_DIR}/cmake/GpuBackend${LINGODB_GPU_TARGET}.cmake")
+        set(LINGODB_GPU_BACKEND_PLUGGED ON)
+    else ()
+        message(FATAL_ERROR "LINGODB_GPU_TARGET must be AUTO, CUDA, HIP or a GPU backend with a "
+                "cmake/GpuBackend<TARGET>.cmake (got '${LINGODB_GPU_TARGET}', no cmake/GpuBackend${LINGODB_GPU_TARGET}.cmake)")
+    endif ()
+    message(STATUS "GPU backend enabled, targeting ${LINGODB_GPU_TARGET}")
+endif (ENABLE_GPU_BACKEND)
+# The backend defines every GPU-aware source sees, derived from LINGODB_GPU_TARGET in this one place
+# so the directories cannot drift apart:
+#   GPU_ENABLED       - a GPU backend is built at all
+#   CUDA_GPU_ENABLED  - the cudaRT device runtime (runtime/GPU/CUDA) is built: CUDA and HIP
+#   METAL_GPU_ENABLED - the Metal device runtime is built (set by its cmake/GpuBackendMETAL.cmake)
+# LINGODB_GPU_CUDA (above) separately selects real CUDA over HIP within the cudaRT runtime.
+# LINGODB_GPU_CUDART: the cudaRT runtime (runtime/GPU/CUDA) and its JIT backend are built.
+if (ENABLE_GPU_BACKEND AND LINGODB_GPU_BACKEND_PLUGGED)
+    set(LINGODB_GPU_CUDART OFF)
+    if (NOT DEFINED LINGODB_GPU_DEFS)
+        message(FATAL_ERROR "cmake/GpuBackend${LINGODB_GPU_TARGET}.cmake must set LINGODB_GPU_DEFS")
+    endif ()
+elseif (ENABLE_GPU_BACKEND)
+    set(LINGODB_GPU_CUDART ON)
+    set(LINGODB_GPU_DEFS GPU_ENABLED=1 CUDA_GPU_ENABLED=1 METAL_GPU_ENABLED=0)
+else ()
+    set(LINGODB_GPU_CUDART OFF)
+    set(LINGODB_GPU_DEFS GPU_ENABLED=0 CUDA_GPU_ENABLED=0 METAL_GPU_ENABLED=0)
+endif ()
+# Applies LINGODB_GPU_DEFS to a target. add_mlir_*_library compiles into the obj.<name> object
+# library, so a define on <name> alone does not reach the sources; apply it to both.
+function(lingodb_apply_gpu_defs target visibility)
+    target_compile_definitions(${target} ${visibility} ${LINGODB_GPU_DEFS})
+    if (TARGET obj.${target})
+        target_compile_definitions(obj.${target} ${visibility} ${LINGODB_GPU_DEFS})
+    endif ()
+endfunction()
 option(ENABLE_BASELINE_BACKEND "enable tpde baseline backend" OFF)
 option(ENABLE_TESTS "enable tests" ON)
 option(ENABLE_MIMALLOC "enable mimalloc allocator" ON)
@@ -201,11 +290,19 @@ gen_rt_def(paht-rt-defs "PreAggregationHashtable.h")
 gen_rt_def(lock-rt-defs "EntryLock.h")
 gen_rt_def(tracing-rt-defs "Tracing.h")
 gen_rt_def(py-rt-defs "PythonRuntime.h")
+# A plugged-in GPU backend's own host runtime functions for generated code (headers relative to
+# include/lingodb/runtime, see cmake/GpuBackend<TARGET>.cmake).
+foreach (backend_rt_header ${LINGODB_GPU_BACKEND_RT_HEADERS})
+    string(MAKE_C_IDENTIFIER "${backend_rt_header}" backend_rt_id)
+    gen_rt_def(gpu-backend-${backend_rt_id}-rt-defs "${backend_rt_header}")
+endforeach ()
 message("cpp files ${runtime_funcs_ptr_libs}")
 string(REPLACE " " ";" runtime_funcs_ptr_libs "${runtime_funcs_ptr_libs}")
 
 add_library(runtime_funcs_ptr ${runtime_funcs_ptr_libs})
 add_dependencies(runtime_funcs_ptr build_includes)
+add_subdirectory(src/runtime)
+target_link_libraries(runtime_funcs_ptr PUBLIC GPU-rt)
 add_subdirectory(src/utility)
 add_subdirectory(src/scheduler)
 add_subdirectory(src/compiler)
@@ -261,15 +358,47 @@ set(LIBS
         MLIRMathTransforms
 )
 
+if (ENABLE_GPU_BACKEND)
+    # Device lowering + serialization (gpu-module-to-binary -> hsaco / fatbin) and
+    # the host gpu-to-llvm runtime glue. Listed explicitly because the vendor
+    # *target* libs are not part of the auto-collected dialect/conversion lists.
+    list(APPEND LIBS
+            MLIRGPUDialect
+            MLIRGPUTransforms
+            MLIRGPUToLLVMIRTranslation
+    )
+    list(APPEND LIBS ${LINGODB_GPU_BACKEND_MLIR_LIBS})
+    if (LINGODB_GPU_TARGET STREQUAL "CUDA")
+        list(APPEND LIBS
+                MLIRGPUToNVVMTransforms
+                MLIRNVVMDialect
+                MLIRNVVMTarget
+                MLIRNVVMToLLVMIRTranslation
+        )
+    elseif (LINGODB_GPU_TARGET STREQUAL "HIP")
+        list(APPEND LIBS
+                MLIRGPUToROCDLTransforms
+                MLIRROCDLDialect
+                MLIRROCDLTarget
+                MLIRROCDLToLLVMIRTranslation
+                MLIRAMDGPUDialect
+                MLIRAMDGPUToROCDL
+                MLIRMathToROCDL
+        )
+    endif ()
+endif (ENABLE_GPU_BACKEND)
+
 find_package(BISON REQUIRED)
 find_package(FLEX REQUIRED)
 set(PRECOMPILED_CC_PATH "${CMAKE_CURRENT_BINARY_DIR}/precompiled_bitcode.cc")
 add_subdirectory(src/catalog)
-add_subdirectory(src/runtime)
 add_subdirectory(src/execution)
 add_subdirectory(src/compiler/frontend)
 add_subdirectory(src/tools)
 add_subdirectory(tools)
+if (COMMAND lingodb_gpu_backend_targets)
+    lingodb_gpu_backend_targets()
+endif ()
 if (ENABLE_TESTS)
     add_subdirectory(test)
 endif ()

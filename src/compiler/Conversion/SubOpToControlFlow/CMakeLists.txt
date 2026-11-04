@@ -20,6 +20,8 @@ add_mlir_conversion_library(MLIRSubOpToControlFlow
         Patterns/Reduce.cpp
         Patterns/ReduceLock.cpp
         Patterns/TupleStream.cpp
+        # A plugged-in GPU backend's lowering (its populateBackendPatternsGPU), see cmake/GpuBackend<TARGET>.cmake.
+        ${LINGODB_GPU_BACKEND_LOWERING_SOURCES}
 
         ADDITIONAL_HEADER_DIRS
         ../../../lingodb/compiler/Conversion/SubOpToControlFlow
@@ -50,3 +52,5 @@ add_mlir_conversion_library(MLIRSubOpToControlFlow
         MLIRSubOperator
         runtime_funcs_ptr
 )
+
+lingodb_apply_gpu_defs(MLIRSubOpToControlFlow PRIVATE)
