@@ -23,6 +23,8 @@
 #include "mlir/InitAllPasses.h"
 #include "mlir/Pass/PassManager.h"
 
+#include "llvm/ADT/ScopeExit.h"
+
 #include <chrono>
 #include <sstream>
 #include <stack>
@@ -283,6 +285,20 @@ class DefaultQueryExecuter : public QueryExecuter {
          exit(1);
       }
       auto* catalog = executionContext->getSession().getCatalog().get();
+#if GPU_ENABLED == 1
+      // Let the device memory manager reclaim the query's memory on every exit from execute()
+      // (after the result processor below has read the results), while the query's task runs:
+      // not in ~ExecutionContext, which the scheduler may run only after the Session is gone.
+      // It runs during unwinding too, where a second exception would terminate: reported instead.
+      // Until a GPU query of the session has created the manager, this does nothing.
+      auto resetGPUState = llvm::make_scope_exit([&]() {
+         try {
+            executionContext->getSession().resetGPUStateForQuery();
+         } catch (const std::exception& e) {
+            std::cerr << "resetting the GPU state after the query failed: " << e.what() << std::endl;
+         }
+      });
+#endif
 
       if (!queryExecutionConfig->frontend) {
          std::cerr << "Frontend is missing" << std::endl;

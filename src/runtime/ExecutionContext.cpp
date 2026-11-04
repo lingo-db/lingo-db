@@ -9,6 +9,10 @@
 #endif
 #include <cassert>
 
+#if GPU_ENABLED == 1
+#include "lingodb/runtime/GPU/DeviceMemoryManager.h"
+#endif
+
 void lingodb::runtime::ExecutionContext::setResult(uint32_t id, uint8_t* ptr) {
    auto* context = getCurrentExecutionContext();
    assert(context);

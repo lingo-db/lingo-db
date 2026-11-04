@@ -1,6 +1,10 @@
 #include "lingodb/runtime/Session.h"
 #include "lingodb/runtime/ExecutionContext.h"
 #include "lingodb/runtime/PythonRuntime.h"
+
+#if GPU_ENABLED == 1
+#include "lingodb/runtime/GPU/DeviceMemoryManager.h"
+#endif
 #include "mlir/IR/MLIRContext.h"
 #ifdef USE_CPYTHON_RUNTIME
 #include "Python.h"
@@ -13,7 +17,11 @@ std::unique_ptr<lingodb::runtime::ExecutionContext> lingodb::runtime::Session::c
 std::shared_ptr<lingodb::catalog::Catalog> lingodb::runtime::Session::getCatalog() {
    return catalog;
 }
-
+void lingodb::runtime::Session::setGPUManager() {
+#if GPU_ENABLED == 1
+   gpuMemManager = createDeviceMemoryManager();
+#endif
+}
 std::shared_ptr<lingodb::runtime::Session> lingodb::runtime::Session::createSession() {
    return std::make_shared<Session>(catalog::Catalog::createEmpty());
 }

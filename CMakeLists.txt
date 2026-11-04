@@ -290,6 +290,7 @@ gen_rt_def(paht-rt-defs "PreAggregationHashtable.h")
 gen_rt_def(lock-rt-defs "EntryLock.h")
 gen_rt_def(tracing-rt-defs "Tracing.h")
 gen_rt_def(py-rt-defs "PythonRuntime.h")
+gen_rt_def(gpu-rt-defs "GPU/DeviceRTWrapper.h")
 # A plugged-in GPU backend's own host runtime functions for generated code (headers relative to
 # include/lingodb/runtime, see cmake/GpuBackend<TARGET>.cmake).
 foreach (backend_rt_header ${LINGODB_GPU_BACKEND_RT_HEADERS})

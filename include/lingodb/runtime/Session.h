@@ -1,6 +1,7 @@
 #ifndef LINGODB_RUNTIME_SESSION_H
 #define LINGODB_RUNTIME_SESSION_H
 #include "lingodb/catalog/Catalog.h"
+#include "lingodb/runtime/GPU/DeviceMemoryManager.h"
 #include "lingodb/scheduler/Scheduler.h"
 
 #include <memory>
@@ -19,9 +20,14 @@ struct WASMSession;
 #endif
 
 namespace lingodb::runtime {
+class DeviceMemoryManager;
 class ExecutionContext;
 class Session {
    std::shared_ptr<catalog::Catalog> catalog;
+   // Created on first use, by the first GPU query of the session: sessions that run only CPU
+   // queries never touch the device.
+   std::unique_ptr<DeviceMemoryManager> gpuMemManager;
+   std::once_flag gpuMemManagerCreated;
 
    public:
 #ifdef USE_CPYTHON_RUNTIME
@@ -53,6 +59,16 @@ class Session {
    std::shared_ptr<catalog::Catalog> getCatalog();
    std::unique_ptr<ExecutionContext> createExecutionContext();
    ~Session();
+   void setGPUManager();
+   DeviceMemoryManager& getGPUMemManager() {
+      std::call_once(gpuMemManagerCreated, [this] { setGPUManager(); });
+      return *gpuMemManager;
+   }
+   // End of a query: let the device memory manager reclaim its per-query memory. No-op until a GPU
+   // query has created it.
+   void resetGPUStateForQuery() {
+      if (gpuMemManager) gpuMemManager->resetPerQuery();
+   }
 };
 } //end namespace lingodb::runtime
 #endif //LINGODB_RUNTIME_SESSION_H

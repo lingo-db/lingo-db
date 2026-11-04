@@ -19,6 +19,10 @@ endif (ENABLE_BASELINE_BACKEND)
 
 list(APPEND COMPILE_DEFS ${LINGODB_GPU_DEFS})
 if (LINGODB_GPU_CUDART)
+    #TODO: might need reenabling
+    #list(APPEND COMPILE_DEFS " CUDA_RUNTIME_LIB=\"${CUDA_RT_OUTPUT_DIR}/liblingodb-mlir_cuda_runtime.so\"")
+    list(APPEND COMPILE_DEFS " GPU_BC_DIR=\"${CMAKE_BINARY_DIR}/src/runtime/GPU/CUDA\"")
+    add_dependencies(runner lingodb-mlir_cuda_runtime)
 endif (LINGODB_GPU_CUDART)
 if (LINGODB_GPU_BACKEND_PLUGGED AND LINGODB_GPU_BACKEND_DEPENDENCIES)
     add_dependencies(runner ${LINGODB_GPU_BACKEND_DEPENDENCIES})

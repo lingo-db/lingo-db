@@ -537,6 +537,7 @@ struct OccKey {
    CUfunction fn;
    size_t perWarpSmem;
    int blockLimit;
+   bool operator==(const OccKey &o) const { return fn == o.fn && perWarpSmem == o.perWarpSmem && blockLimit == o.blockLimit; }
 };
 struct OccKeyHash {
    size_t operator()(const OccKey &k) const {

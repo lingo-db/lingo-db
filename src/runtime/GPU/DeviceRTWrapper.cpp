@@ -1,0 +1,23 @@
+// The DeviceMemoryFuncs every GPU backend shares: device memory, streams, copies, all through the
+// execution context's DeviceMemoryManager. Each GPU backend implements the others (CUDA/HIP:
+// CUDA/DeviceRTWrapperCUDA.cpp, Metal: METAL/DeviceRTWrapperMetal.cpp); DeviceRTWrapperStubs.cpp
+// stubs them for the CPU-only build.
+#include "lingodb/runtime/GPU/DeviceRTWrapper.h"
+#include <iostream>
+namespace runtime = lingodb::runtime;
+
+// Query-scoped scratch tracking (defined in MemoryPool.cu). These two entry points hand out raw
+// per-query device scratch (per-step kernel-arg contexts, sort output, TopK gather buffer, kernel-
+// local arrays); register each so the between-query reclaim frees any that aren't freed explicitly.
+// The cached DB-table arrays use a SEPARATE path (DeviceMemoryManager::fetchArray) and must NOT be
+// tracked here -- they are pinned and persist across queries.
+extern "C" void mgpu_track_query_alloc(void* ptr); // NOLINT(readability-identifier-naming): runtime entry point, called by name
+extern "C" void mgpu_untrack_query_alloc(void* ptr); // NOLINT(readability-identifier-naming)
+
+void runtime::DeviceMemoryFuncs::freePtrForArray(uint8_t* arrayPtr) {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   // std::cout << "[DeviceMemoryFuncs::getPtrForArray()]ExecCTX_ptr = " << (void*) executionContext << " " << arraySize << "\n";
+   assert(executionContext);
+   mgpu_untrack_query_alloc(arrayPtr); // freed explicitly now; drop from the reclaim list to avoid a double free
+   return executionContext->getGPUMemManager().freeArray(arrayPtr);
+}
