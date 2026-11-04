@@ -168,6 +168,23 @@ def Member : SubOperator_Attr<"Member"> {
     let storageClass = "MemberAttrStorage";
     let hasCustomAssemblyFormat = 1;
 }
+def DeviceType: I32EnumAttr<"DeviceType", "An attribute to mark execution step device",
+    [
+        I32EnumAttrCase<"CPU", 0>,
+        I32EnumAttrCase<"GPU", 1>
+    ]> {
+    let cppNamespace = "::lingodb::compiler::dialect::subop";
+}
+
+def DataMovementDirection: I32EnumAttr<"DataMovementDirection", "An attribute to indicate data transfer direction",
+    [
+        I32EnumAttrCase<"toDevice", 0>,
+        I32EnumAttrCase<"fromDevice", 1>
+    ]> {
+    let cppNamespace = "::lingodb::compiler::dialect::subop";
+}
+
+
 
 //===----------------------------------------------------------------------===//
 // Types
@@ -519,6 +536,13 @@ def LockOp : SubOperator_Op<"lock", [SubOperator,DeclareOpInterfaceMethods<State
   }];
   let regions = (region SizedRegion<1>:$nested);
   let assemblyFormat = [{ $stream `lock` `(` $ref `)` $nested attr-dict }];
+}
+
+
+def StateContextSwitchOp : SubOperator_Op<"state_context_switch", [SubOperator,DeclareOpInterfaceMethods<StateUsingSubOperator>]> {
+   let arguments = (ins AnyType: $input, DataMovementDirection:$direction);
+   let results = (outs AnyType: $output);
+   let assemblyFormat = [{ $input `:` type($input) `->` type($output) attr-dict }];
 }
 
 
@@ -1006,10 +1030,19 @@ def ExecutionGroupReturnOp : SubOperator_Op<"execution_group_return",[Terminator
 }
 def ExecutionStepOp : SubOperator_Op<"execution_step",[SubOperator,IsolatedFromAbove,DeclareOpInterfaceMethods<StateUsingSubOperator>]> {
     let summary = "execution step";
-    let arguments = (ins Variadic<AnyType>:$inputs, BoolArrayAttr:$is_thread_local);
+    let arguments = (ins Variadic<AnyType>:$inputs, BoolArrayAttr:$is_thread_local, DefaultValuedAttr<DeviceType, "DeviceType::CPU">:$device_type);
     let results = (outs Variadic<AnyType>:$results);
     let regions = (region SizedRegion<1>:$sub_ops);
     let assemblyFormat = [{ ($inputs^ `:` type($inputs))? $is_thread_local custom<CustRegion>($sub_ops)  (`->` type($results)^ )? attr-dict-with-keyword }];
+        let extraClassDeclaration = [{
+            bool isOnCPU() {
+                return getDeviceType() == DeviceType::CPU;
+            }
+            bool isOnGPU() {
+                return getDeviceType() == DeviceType::GPU;
+            }
+        }];
+
 }
 def ExecutionStepReturnOp : SubOperator_Op<"execution_step_return",[Terminator]> {
    let summary = "execution step return";

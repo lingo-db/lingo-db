@@ -105,6 +105,12 @@ class RelAlgLoweringStep : public LoweringStep {
    }
 };
 class SubOpLoweringStep : public LoweringStep {
+   bool withGPU;
+
+   public:
+   SubOpLoweringStep(bool withGPU) : withGPU(withGPU) {}
+
+   protected:
    std::string getShortName() const override {
       return "hl-imperative";
    }
@@ -135,6 +141,9 @@ class SubOpLoweringStep : public LoweringStep {
       if (!moduleOp->hasAttr("subop.sequential")) {
          optSubOpPm.addNestedPass<mlir::func::FuncOp>(subop::createParallelizePass());
          optSubOpPm.addPass(subop::createSpecializeParallelPass());
+      }
+      if (withGPU) {
+         optSubOpPm.addPass(subop::createSplitToDevicesPass());
       }
       optSubOpPm.addPass(subop::createPrepareLoweringPass());
 #if ENABLE_REFCOUNT == 1
@@ -427,7 +436,8 @@ std::unique_ptr<QueryExecutionConfig> createQueryExecutionConfig(execution::Exec
    config->parallel = !(GPU_ENABLED && runMode == ExecutionMode::GPU);
    config->queryOptimizer = std::make_unique<DefaultQueryOptimizer>();
    config->loweringSteps.emplace_back(std::make_unique<RelAlgLoweringStep>());
-   config->loweringSteps.emplace_back(std::make_unique<SubOpLoweringStep>());
+   // A GPU build places steps on the GPU only in GPU mode; the other modes lower for the CPU.
+   config->loweringSteps.emplace_back(std::make_unique<SubOpLoweringStep>(GPU_ENABLED && runMode == ExecutionMode::GPU));
    config->loweringSteps.emplace_back(std::make_unique<DefaultImperativeLowering>());
 #if defined(ASAN_ACTIVE)
    if (runMode == ExecutionMode::DEBUGGING) {

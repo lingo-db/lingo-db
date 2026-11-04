@@ -1549,6 +1549,20 @@ void subop::MaterializeOp::updateStateType(subop::SubOpStateUsageTransformer& tr
       setMappingAttr(transformer.updateMapping(getMapping()));
    }
 }
+void subop::StateContextSwitchOp::replaceColumns(subop::SubOpStateUsageTransformer& transformer, tuples::Column* oldColumn, tuples::Column* newColumn) {
+   assert(false && "should not happen");
+}
+
+void subop::StateContextSwitchOp::updateStateType(subop::SubOpStateUsageTransformer& transformer, mlir::Value state, mlir::Type newType) {
+   auto val = getInput();
+   auto res = getOutput();
+   assert(val == state);
+   val.setType(newType);
+   for (auto& use : res.getUses()) {
+      mlir::cast<subop::StateUsingSubOperator>(use.getOwner()).updateStateType(transformer, res, newType);
+   }
+   res.setType(newType);
+}
 
 void subop::ExecutionStepOp::replaceColumns(subop::SubOpStateUsageTransformer& transformer, tuples::Column* oldColumn, tuples::Column* newColumn) {
    assert(false && "should not happen");
