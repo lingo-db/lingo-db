@@ -632,25 +632,41 @@ class BufferGetMemRefOpLowering : public OpConversionPattern<util::BufferGetMemR
       return success();
    }
 };
-
 class PtrTagMatchesLowering : public OpConversionPattern<util::PtrTagMatches> {
    public:
    using OpConversionPattern<util::PtrTagMatches>::OpConversionPattern;
    LogicalResult matchAndRewrite(util::PtrTagMatches op, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
       auto loc = op->getLoc();
-      //optain lookup table:
-      // if there is not yet a llvm.mlir global with name bloomMasks than create it in module (external linkage, no value)
-      auto moduleOp = op->getParentOfType<ModuleOp>();
-      auto globalOp = moduleOp.lookupSymbol<mlir::LLVM::GlobalOp>("bloomMasks");
-      if (!globalOp) {
-         OpBuilder::InsertionGuard guard(rewriter);
-         rewriter.setInsertionPointToStart(moduleOp.getBody());
-         //Type global_type, /*optional*/bool constant, ::llvm::StringRef sym_name, ::mlir::LLVM::Linkage linkage
-         globalOp = rewriter.create<mlir::LLVM::GlobalOp>(loc, mlir::LLVM::LLVMArrayType::get(rewriter.getI16Type(), 2048), true, mlir::LLVM::Linkage::External, "bloomMasks", mlir::Attribute());
+      mlir::Value bloomMaskPtr;
+      auto gpuModuleOp = op->getParentOfType<mlir::gpu::GPUModuleOp>();
+      if (gpuModuleOp) {
+         //lookup or create a function (external linkage, no body) that returns the pointer to the bloomMask
+         auto fn = gpuModuleOp.lookupSymbol<mlir::func::FuncOp>("getBloomMasksPtr");
+         if (!fn) {
+            OpBuilder::InsertionGuard guard(rewriter);
+            rewriter.setInsertionPointToStart(gpuModuleOp.getBody());
+            //StringRef name, Type type, Linkage linkage = Linkage::External
+            fn = rewriter.create<mlir::func::FuncOp>(loc, "getBloomMasksPtr", mlir::FunctionType::get(rewriter.getContext(), {}, mlir::LLVM::LLVMPointerType::get(rewriter.getContext())), rewriter.getStringAttr("private"), mlir::ArrayAttr{}, mlir::ArrayAttr{});
+         }
+         // call function at the beginning of the current kernel function to obtain the pointer (set insertion point to the start of the current function)
+         {
+            auto funcOp = op->getParentOfType<mlir::gpu::GPUFuncOp>();
+            mlir::OpBuilder::InsertionGuard guard(rewriter);
+            rewriter.setInsertionPointToStart(&funcOp.getBody().front());
+            bloomMaskPtr = rewriter.create<mlir::func::CallOp>(loc, fn, mlir::ValueRange{}).getResult(0);
+         }
+      } else {
+         auto moduleOp = op->getParentOfType<mlir::ModuleOp>();
+         auto globalOp = moduleOp.lookupSymbol<mlir::LLVM::GlobalOp>("bloomMasks");
+         if (!globalOp) {
+            OpBuilder::InsertionGuard guard(rewriter);
+            rewriter.setInsertionPointToStart(moduleOp.getBody());
+            //Type global_type, /*optional*/bool constant, ::llvm::StringRef sym_name, ::mlir::LLVM::Linkage linkage
+            globalOp = rewriter.create<mlir::LLVM::GlobalOp>(loc, mlir::LLVM::LLVMArrayType::get(rewriter.getI16Type(), 2048), true, mlir::LLVM::Linkage::External, "bloomMasks", mlir::Attribute());
+         }
+         //load the bloom mask from global
+         bloomMaskPtr = rewriter.create<mlir::LLVM::AddressOfOp>(loc, globalOp);
       }
-      //load the bloom mask from global
-      mlir::Value bloomMaskPtr = rewriter.create<mlir::LLVM::AddressOfOp>(loc, globalOp);
-
       //take the top 11 bytes from hash value by shifting (64-11) bits to the right
       Value shiftAmount = rewriter.create<mlir::LLVM::ConstantOp>(loc, rewriter.getI64Type(), rewriter.getI64IntegerAttr(53));
       Value slot = rewriter.create<LLVM::LShrOp>(loc, adaptor.getHash(), shiftAmount);
@@ -658,16 +674,25 @@ class PtrTagMatchesLowering : public OpConversionPattern<util::PtrTagMatches> {
       Value tagPtr = rewriter.create<LLVM::GEPOp>(loc, bloomMaskPtr.getType(), rewriter.getI16Type(), bloomMaskPtr, ValueRange{slot});
       Value tag = rewriter.create<LLVM::LoadOp>(loc, rewriter.getI16Type(), tagPtr);
       //entry: (uint16_t)ptr
-      Value entry = rewriter.create<LLVM::PtrToIntOp>(loc, rewriter.getI16Type(), adaptor.getRef());
+      Value entry;
+      // The device compares in 32 bits: the GPU backends' LLVM crashed on the i16 version.
+      auto cmpType = gpuModuleOp ? rewriter.getI32Type() : rewriter.getI16Type();
+      if (gpuModuleOp) {
+         tag = rewriter.create<LLVM::ZExtOp>(loc, cmpType, tag);
+         entry = rewriter.create<LLVM::PtrToIntOp>(loc, rewriter.getI64Type(), adaptor.getRef());
+         entry = rewriter.create<LLVM::TruncOp>(loc, cmpType, entry);
+      } else {
+         entry = rewriter.create<LLVM::PtrToIntOp>(loc, cmpType, adaptor.getRef());
+      }
       //return ! (tag & ~ entry)
-      Value negatedEntry = rewriter.create<LLVM::XOrOp>(loc, entry, rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI16Type(), rewriter.getI16IntegerAttr(0xffff)));
+      Value negatedEntry = rewriter.create<LLVM::XOrOp>(loc, entry, rewriter.create<LLVM::ConstantOp>(loc, cmpType, rewriter.getIntegerAttr(cmpType, -1)));
       Value anded = rewriter.create<LLVM::AndOp>(loc, tag, negatedEntry);
-      Value isMatch = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::eq, anded, rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI16Type(), rewriter.getI16IntegerAttr(0)));
+      Value isMatch = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::eq, anded, rewriter.create<LLVM::ConstantOp>(loc, cmpType, rewriter.getIntegerAttr(cmpType, 0)));
       rewriter.replaceOp(op, isMatch);
-
       return success();
    }
 };
+
 class UnTagPtrLowering : public OpConversionPattern<util::UnTagPtr> {
    public:
    using OpConversionPattern<util::UnTagPtr>::OpConversionPattern;
@@ -676,7 +701,8 @@ class UnTagPtrLowering : public OpConversionPattern<util::UnTagPtr> {
       Value ptrAsInt = rewriter.create<LLVM::PtrToIntOp>(loc, rewriter.getI64Type(), adaptor.getRef());
       //shift 16 bits to right
       Value shiftAmount = rewriter.create<mlir::LLVM::ConstantOp>(loc, rewriter.getI64Type(), rewriter.getI64IntegerAttr(16));
-      Value ptrWithoutTag = rewriter.create<LLVM::LShrOp>(loc, ptrAsInt, shiftAmount);
+      // The device untags with an arithmetic shift (as on amd-gpu-tpcds), the host with a logical one.
+      Value ptrWithoutTag = op->getParentOfType<mlir::gpu::GPUModuleOp>() ? rewriter.create<LLVM::AShrOp>(loc, ptrAsInt, shiftAmount).getResult() : rewriter.create<LLVM::LShrOp>(loc, ptrAsInt, shiftAmount).getResult();
       ptrWithoutTag = rewriter.create<LLVM::IntToPtrOp>(loc, adaptor.getRef().getType(), ptrWithoutTag);
       rewriter.replaceOp(op, ptrWithoutTag);
       return success();

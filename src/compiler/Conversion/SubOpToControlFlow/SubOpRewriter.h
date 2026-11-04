@@ -53,6 +53,14 @@ class SubOpRewriter {
       mlir::Value rowIndex;
    } sortedViewEmit;
 
+   // Join probe: LookupOpenAddresingMultiMapLowering (writer, Patterns/OAMultiMap.cpp) -> ScanListOALowering
+   // (reader, same file). The lookup carries the key-equality region, the scan of its match list
+   // inlines it per probed slot. The scan only sees the list value, so the channel is keyed by the
+   // list type, which is the type of the lookup's ref column and names the probed state.
+   struct OAProbeChannel {
+      llvm::DenseMap<mlir::Type, mlir::Block*> keyEq;
+   } oaProbe;
+
    // Kernel-local arrays of this step: CreateKernelLocalOpLoweringGPU (writer,
    // Patterns/KernelLocal.cpp) allocates each array in the step wrapper and frees it at the
    // wrapper's end; every scan that launches the step's kernel (readers) passes the arrays as the

@@ -4,6 +4,8 @@
 #include "lingodb/runtime/ArrowTypeDescription.h"
 #include "lingodb/runtime/GPU/CUDA/CudaMemPool.cuh"
 #include "lingodb/runtime/GPU/CUDA/GrowingBuffer.cuh"
+#include "lingodb/runtime/GPU/CUDA/LazyJoinHashtable.cuh"
+#include "lingodb/runtime/GPU/CUDA/OpenAddressingMultiMap.cuh"
 #include "lingodb/runtime/GPU/CUDA/ResultTable.cuh"
 #include "lingodb/runtime/GPU/DeviceRTWrapper.h"
 #include "lingodb/runtime/GPU/PooledDeviceMemoryManager.h"
@@ -21,6 +23,19 @@ namespace runtime = lingodb::runtime;
 
 void runtime::DeviceMemoryFuncs::initializeGrowingBufferOnCPU(uint8_t* growingBuffer, int32_t initCapacity, int32_t typeSize) {
    new (growingBuffer) cudaRT::GrowingBuffer(typeSize, initCapacity);
+}
+
+uint8_t* runtime::DeviceMemoryFuncs::createHashIndexedView(uint8_t* growingBuffer) {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   assert(executionContext);
+   uint8_t* stream = executionContext->getGPUMemManager().getThreadStream();
+   return reinterpret_cast<uint8_t*>(cudaRT::buildHashIndexedView(reinterpret_cast<cudaRT::GrowingBuffer*>(growingBuffer), stream));
+}
+uint8_t* runtime::DeviceMemoryFuncs::createOpenAddressingMultiMap(uint8_t* growingBuffer, int32_t forceBloom) {
+   auto* executionContext = runtime::getCurrentExecutionContext();
+   assert(executionContext);
+   uint8_t* stream = executionContext->getGPUMemManager().getThreadStream();
+   return reinterpret_cast<uint8_t*>(cudaRT::buildOpenAddressingMultiMap(reinterpret_cast<cudaRT::GrowingBuffer*>(growingBuffer), stream, forceBloom));
 }
 
 // cudaRT result tables are GpuResultTables (kGpuRowIndexedResultTable); these are metalRT's.

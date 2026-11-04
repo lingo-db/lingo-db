@@ -288,6 +288,14 @@ def MultiMap : SubOperator_Type<"MultiMap", "multimap",[State,LookupAbleState]> 
         StateMembersAttr getMembers();
     }];
 }
+def OpenAddressingMultiMap : SubOperator_Type<"OAMultiMap", "oa_multimap",[State,LookupAbleState]> {
+    let summary = "multi map: key -> [values]";
+    let parameters = (ins "StateMembersAttr":$keyMembers,"StateMembersAttr":$valueMembers );
+    let assemblyFormat = "`<` custom<StateMembers>($keyMembers) `,` custom<StateMembers>($valueMembers) `>`";
+    let extraClassDeclaration = [{
+        StateMembersAttr getMembers();
+    }];
+}
 def ExternalHashIndex : SubOperator_Type<"ExternalHashIndex", "externalhashindex",[State,LookupAbleState]> {
     let summary = "external hash index: key -> [values]";
     let parameters = (ins "StateMembersAttr": $keyMembers, "StateMembersAttr": $valueMembers);
@@ -791,6 +799,15 @@ def CreateHashIndexedView : SubOperator_Op<"create_hash_indexed_view", [SubOpera
     let arguments = (ins Buffer:$source,Member: $hash_member, Member: $link_member);
     let results = (outs HashIndexedView:$result);
     let assemblyFormat = [{ $source `:` type($source) `hash` `(` $hash_member `)` `link` `(` $link_member `)` `->` type($result) attr-dict }];
+      let extraClassDeclaration = [{
+          llvm::SmallVector<Member> getWrittenMembers();
+          llvm::SmallVector<Member> getReadMembers();
+      }];
+}
+def CreateOAMultiMap : SubOperator_Op<"create_oa_multi_map", [SubOperator]> {
+    let arguments = (ins Buffer:$source,Member: $hash_member);
+    let results = (outs OpenAddressingMultiMap:$result);
+    let assemblyFormat = [{ $source `:` type($source) `hash` `(` $hash_member `)`  `->` type($result) attr-dict }];
       let extraClassDeclaration = [{
           llvm::SmallVector<Member> getWrittenMembers();
           llvm::SmallVector<Member> getReadMembers();

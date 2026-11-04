@@ -42,6 +42,10 @@ void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::C
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createEliminateNullableTypesPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createOptimizeImplementationsPass(options));
    if (catalog) {
+      if (options.markSingleMatchJoins) {
+         // While the metadata (primary keys) is attached and the join implementations are chosen.
+         pm.addNestedPass<mlir::func::FuncOp>(relalg::createStampSingleMatchPass());
+      }
       pm.addNestedPass<mlir::func::FuncOp>(relalg::createDetachMetaDataPass());
    }
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createCommonSubtreeEliminationPass());

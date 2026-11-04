@@ -9,6 +9,7 @@ add_mlir_conversion_library(MLIRSubOpToControlFlow
         Patterns/KernelLocal.cpp
         Patterns/Table.cpp
         Patterns/Buffer.cpp
+        Patterns/OAMultiMap.cpp
         Patterns/HashMap.cpp
         Patterns/HashMultiMap.cpp
         Patterns/ExternalHashIndex.cpp
@@ -29,6 +30,7 @@ add_mlir_conversion_library(MLIRSubOpToControlFlow
 
         DEPENDS
         join-ht-rt-defs
+        oa-join-ht-rt-defs
         ht-rt-defs
         hmm-rt-defs
         ds-it-rt-defs

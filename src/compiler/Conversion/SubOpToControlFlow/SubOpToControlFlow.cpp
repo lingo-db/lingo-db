@@ -38,6 +38,10 @@ PatternList getGPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    populateKernelLocalPatternsGPU(registrar);
    populateTablePatternsGPU(registrar);
    populateBufferPatternsGPU(registrar);
+   populateOAMultiMapPatternsGPU(registrar);
+   populateHashMultiMapPatternsGPU(registrar);
+   populateExternalHashIndexPatternsGPU(registrar);
+   populateViewsPatternsGPU(registrar);
    populateTupleStreamPatternsGPU(registrar);
    return patterns;
 }
@@ -142,6 +146,7 @@ PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    populateKernelLocalPatternsCPU(registrar);
    populateTablePatternsCPU(registrar);
    populateBufferPatternsCPU(registrar);
+   populateOAMultiMapPatternsCPU(registrar);
    populateHashMapPatternsCPU(registrar);
    populateHashMultiMapPatternsCPU(registrar);
    populateExternalHashIndexPatternsCPU(registrar);
@@ -249,6 +254,9 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
    typeConverter.addConversion([&](subop::HashIndexedViewType t) -> Type {
       return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
    });
+   typeConverter.addConversion([&](subop::OAMultiMapType t) -> Type {
+      return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
+   });
    typeConverter.addConversion([&](subop::HeapType t) -> Type {
       return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
    });
@@ -296,6 +304,16 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
       }
       if (auto hashMultiMapType = mlir::dyn_cast_or_null<subop::HashMultiMapType>(t.getState())) {
          return util::RefType::get(t.getContext(), getHashMultiMapEntryType(hashMultiMapType, typeConverter));
+      }
+      if (auto hashIndexedViewType = mlir::dyn_cast_or_null<subop::HashIndexedViewType>(t.getState())) {
+         if (hashIndexedViewType.getCompareHashForLookup()) {
+            return mlir::TupleType::get(t.getContext(), {util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8)), mlir::IndexType::get(t.getContext())});
+         } else {
+            return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
+         }
+      }
+      if (auto oaType = mlir::dyn_cast_or_null<subop::OAMultiMapType>(t.getState())) {
+         return getOAMultiMapSlotStorage(nullptr, oaType, &typeConverter).getRefType();
       }
       return mlir::TupleType::get(t.getContext(), {util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8)), mlir::IndexType::get(t.getContext())});
    });

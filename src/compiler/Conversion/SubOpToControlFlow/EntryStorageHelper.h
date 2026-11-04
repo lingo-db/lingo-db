@@ -22,9 +22,10 @@ class EntryStorageHelper {
 
    public:
    static bool compressionEnabled;
-   EntryStorageHelper(mlir::Operation* op, subop::StateMembersAttr members, bool withLock, mlir::TypeConverter* typeConverter) : op(op), members(members), withLock(withLock) {
+   EntryStorageHelper(mlir::Operation* op, subop::StateMembersAttr members, bool withLock, mlir::TypeConverter* typeConverter, llvm::SmallVector<mlir::Type> preTypes = {}) : op(op), members(members), withLock(withLock) {
       auto& memberManager = members.getContext()->getLoadedDialect<subop::SubOperatorDialect>()->getMemberManager();
       llvm::SmallVector<mlir::Type> types;
+      types.insert(types.end(), preTypes.begin(), preTypes.end());
       size_t nullBitOffset = 0;
       for (auto m : members.getMembers()) {
          auto type = memberManager.getType(m);
@@ -291,6 +292,14 @@ template <class HtType>
 mlir::TupleType getHtEntryType(HtType t, mlir::TypeConverter& converter) {
    auto i8PtrType = util::RefType::get(t.getContext(), IntegerType::get(t.getContext(), 8));
    return mlir::TupleType::get(t.getContext(), {i8PtrType, mlir::IndexType::get(t.getContext()), getHtKVType(t, converter)});
+}
+// The storage of one slot of an OA multimap (a join's open-addressing table): [hash (index),
+// keys..., values...], the buffer entry its build copies from.
+inline EntryStorageHelper getOAMultiMapSlotStorage(mlir::Operation* op, subop::OAMultiMapType t, mlir::TypeConverter* typeConverter) {
+   llvm::SmallVector<subop::Member> slotMembers;
+   for (auto m : t.getKeyMembers().getMembers()) slotMembers.push_back(m);
+   for (auto m : t.getValueMembers().getMembers()) slotMembers.push_back(m);
+   return EntryStorageHelper(op, subop::StateMembersAttr::get(t.getContext(), slotMembers), false, typeConverter, {mlir::IndexType::get(t.getContext())});
 }
 inline mlir::TupleType getHashMultiMapEntryType(subop::HashMultiMapType t, mlir::TypeConverter& converter) {
    auto keyTupleType = EntryStorageHelper(nullptr, t.getKeyMembers(), false, &converter).getStorageType();

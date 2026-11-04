@@ -276,7 +276,7 @@ class ScanRefsTableLoweringGPU : public SubOpConversionPattern<subop::ScanRefsOp
       bool probes = false;
       if (auto step = scanOp->getParentOfType<subop::ExecutionStepOp>()) {
          for (mlir::Value operand : step->getOperands()) {
-            if (mlir::isa<subop::HashIndexedViewType>(operand.getType())) {
+            if (mlir::isa<subop::OAMultiMapType, subop::HashIndexedViewType>(operand.getType())) {
                probes = true;
                break;
             }

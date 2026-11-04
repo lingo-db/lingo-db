@@ -28,6 +28,7 @@
 #include "lingodb/compiler/runtime/Heap.h"
 #include "lingodb/compiler/runtime/LazyJoinHashtable.h"
 #include "lingodb/compiler/runtime/LingoDBHashIndex.h"
+#include "lingodb/compiler/runtime/OpenAddressingMultiMap.h"
 #include "lingodb/compiler/runtime/PreAggregationHashtable.h"
 #include "lingodb/compiler/runtime/RelationHelper.h"
 #include "lingodb/compiler/runtime/SegmentTreeView.h"

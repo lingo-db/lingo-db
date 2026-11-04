@@ -35,6 +35,12 @@ std::unique_ptr<mlir::Pass> createEliminateTrivialJoinPass();
 std::unique_ptr<mlir::Pass> createSimplifyAggregationsPass();
 std::unique_ptr<mlir::Pass> createAttachMetaDataPass(catalog::Catalog& db);
 std::unique_ptr<mlir::Pass> createDetachMetaDataPass();
+// Stamps join ops `buildKeyUnique` when the build-side join keys are a
+// duplicate-free key (=> probe yields <=1 match). Must run while meta is
+// attached (FunctionalDependencies needs the PK) and after join-impl selection
+// (needs leftHash/rightHash); the attr then persists to RelAlgToSubOp, which
+// stamps the produced scan_list `single_match` for the GPU buffering gate.
+std::unique_ptr<mlir::Pass> createStampSingleMatchPass();
 
 std::unique_ptr<mlir::Pass> createTrackTuplesPass();
 

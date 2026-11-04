@@ -414,4 +414,14 @@ void populateHashMultiMapPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<HashMultiMapRefGatherOpLowering>();
    patterns.add<HashMultiMapScatterOp>();
 }
+void populateHashMultiMapPatternsGPU(PatternRegistrar& patterns) {
+   patterns.add<CreateHashMultiMapLowering>();
+   patterns.add<InsertMultiMapLowering>();
+   patterns.add<LookupHashMultiMapLowering>();
+   patterns.add<ScanMultiMapListLowering>();
+   patterns.add<ScanHashMultiMap>();
+   patterns.add<HashMultiMapRefGatherOpLowering>();
+   patterns.add<HashMultiMapScatterOp>();
+}
+
 } // namespace lingodb::compiler::subop_to_cf

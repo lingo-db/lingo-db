@@ -178,7 +178,9 @@ class LookupHashIndexedViewLowering : public SubOpTupleStreamConsumerConversionP
       Value htMask = rewriter.create<util::LoadElementOp>(loc, indexType, castedPointer, 1);
       Value buckedPos = rewriter.create<arith::AndIOp>(loc, htMask, hash);
       Value ptr = rewriter.create<util::LoadOp>(loc, rewriter.getPtrType(), ht, buckedPos);
-      //optimization
+      // Whether the bucket's bloom tag admits the hash goes into the list ref: ScanListLowering skips
+      // only the chain walk, as the consumer may have to run for an empty list too (anti and outer
+      // joins).
       Value refValid = rewriter.create<util::PtrTagMatches>(loc, rewriter.getI1Type(), ptr, hash);
       ptr = rewriter.create<util::UnTagPtr>(loc, ptr.getType(), ptr);
       Value matches = rewriter.create<util::PackOp>(loc, ValueRange{ptr, hash, refValid});
@@ -225,7 +227,14 @@ class CreateHashIndexedViewLowering : public SubOpConversionPattern<subop::Creat
       auto linkIsFirst = bufferType.getMembers().getMembers()[0] == createOp.getLinkMember().getMember();
       auto hashIsSecond = bufferType.getMembers().getMembers()[1] == createOp.getHashMember().getMember();
       if (!linkIsFirst || !hashIsSecond) return failure();
-      auto htView = rt::HashIndexedView::build(rewriter, createOp->getLoc())({adaptor.getSource()})[0];
+
+      mlir::Value htView;
+      if (createOp->getParentOfType<subop::ExecutionStepOp>().isOnGPU()) {
+         // Special case where one op is the entire pipeline implemented in rt, we should be able to launch it as one rt call
+         htView = rt::DeviceMemoryFuncs::createHashIndexedView(rewriter, createOp->getLoc())({adaptor.getSource()})[0];
+      } else {
+         htView = rt::HashIndexedView::build(rewriter, createOp->getLoc())({adaptor.getSource()})[0];
+      }
       rewriter.replaceOp(createOp, htView);
       return success();
    }
@@ -239,4 +248,13 @@ void populateViewsPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<LookupSegmentTreeViewLowering>();
    patterns.add<CreateArrayLowering>();
 }
+void populateViewsPatternsGPU(PatternRegistrar& patterns) {
+   patterns.add<CreateHashIndexedViewLowering>();
+   patterns.add<LookupHashIndexedViewLowering>();
+   patterns.add<ScanListLowering>();
+   patterns.add<CreateSegmentTreeViewLowering>();
+   patterns.add<LookupSegmentTreeViewLowering>();
+   patterns.add<CreateArrayLowering>();
+}
+
 } // namespace lingodb::compiler::subop_to_cf

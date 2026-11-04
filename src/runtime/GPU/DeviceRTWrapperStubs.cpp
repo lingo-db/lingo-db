@@ -22,6 +22,16 @@ void runtime::DeviceMemoryFuncs::initializeGrowingBufferOnCPU(uint8_t* growingBu
    assert(false);
 }
 
+uint8_t* runtime::DeviceMemoryFuncs::createHashIndexedView(uint8_t* growingBuffer) {
+   assert(false);
+   return nullptr;
+}
+
+uint8_t* runtime::DeviceMemoryFuncs::createOpenAddressingMultiMap(uint8_t* growingBuffer, int32_t forceBloom) {
+   assert(false);
+   return nullptr;
+}
+
 void runtime::DeviceMemoryFuncs::initGpuColumnBuilderOnCPU(uint8_t* builder, int32_t typeSize, runtime::VarLen32 typeDescr) {
    assert(false);
 }

@@ -82,6 +82,9 @@ subop::StateMembersAttr subop::HashMultiMapType::getMembers() {
 subop::StateMembersAttr subop::MultiMapType::getMembers() {
    return subop::StateMembersAttr::get(this->getContext(), combineMembers(getKeyMembers(), getValueMembers()));
 }
+subop::StateMembersAttr subop::OAMultiMapType::getMembers() {
+   return subop::StateMembersAttr::get(this->getContext(), combineMembers(getKeyMembers(), getValueMembers()));
+}
 subop::StateMembersAttr subop::ExternalHashIndexType::getMembers() {
    return subop::StateMembersAttr::get(this->getContext(), combineMembers(getKeyMembers(), getValueMembers()));
 }

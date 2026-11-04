@@ -10,6 +10,11 @@ struct PlannerOptions {
    bool buildSideGroupJoinAggregates = false;
    // A selection on a base table may become a restriction that the table scan applies.
    bool baseTableRestrictions = true;
+   // A join may probe a table's persistent hash index (index-nested-loop join).
+   bool indexJoins = true;
+   // Joins whose build keys are duplicate-free are marked `buildKeyUnique` (StampSingleMatch): every
+   // probe has at most one match.
+   bool markSingleMatchJoins = false;
 };
 } // namespace lingodb::compiler::dialect::relalg
 #endif //LINGODB_COMPILER_DIALECT_RELALG_PLANNEROPTIONS_H

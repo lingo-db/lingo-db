@@ -139,7 +139,7 @@ class SubOpLoweringStep : public LoweringStep {
       optSubOpPm.addPass(subop::createCommonPiplineEliminationPass());
       if (enabledPasses.contains("ReuseLocal"))
          optSubOpPm.addPass(subop::createReuseLocalPass());
-      optSubOpPm.addPass(subop::createSpecializeSubOpPass(enabledPasses.contains("Specialize")));
+      optSubOpPm.addPass(subop::createSpecializeSubOpPass(enabledPasses.contains("Specialize"), withGPU));
       optSubOpPm.addPass(subop::createNormalizeSubOpPass());
       if (enabledPasses.contains("PullGatherUp"))
          optSubOpPm.addPass(subop::createPullGatherUpPass());
@@ -471,6 +471,8 @@ std::unique_ptr<QueryExecutionConfig> createQueryExecutionConfig(execution::Exec
    if (GPU_ENABLED && runMode == ExecutionMode::GPU) {
       plannerOptions.buildSideGroupJoinAggregates = true;
       plannerOptions.baseTableRestrictions = false; // the GPU table scan applies none
+      plannerOptions.indexJoins = false; // the persistent hash indices stay on the host
+      plannerOptions.markSingleMatchJoins = true;
    }
    config->queryOptimizer = std::make_unique<DefaultQueryOptimizer>(plannerOptions);
    config->loweringSteps.emplace_back(std::make_unique<RelAlgLoweringStep>());

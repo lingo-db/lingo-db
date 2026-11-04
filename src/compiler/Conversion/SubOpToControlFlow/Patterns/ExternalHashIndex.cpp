@@ -159,4 +159,11 @@ void populateExternalHashIndexPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<LookupExternalHashIndexLowering>();
    patterns.add<ExternalHashIndexRefGatherOpLowering>();
 }
+void populateExternalHashIndexPatternsGPU(PatternRegistrar& patterns) {
+   patterns.add<GetExternalHashIndexLowering>();
+   patterns.add<ScanExternalHashIndexListLowering>();
+   patterns.add<LookupExternalHashIndexLowering>();
+   patterns.add<ExternalHashIndexRefGatherOpLowering>();
+}
+
 } // namespace lingodb::compiler::subop_to_cf

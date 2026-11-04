@@ -6,7 +6,9 @@ namespace lingodb::compiler::dialect {
 namespace subop {
 std::unique_ptr<mlir::Pass> createFoldColumnsPass();
 std::unique_ptr<mlir::Pass> createNormalizeSubOpPass();
-std::unique_ptr<mlir::Pass> createSpecializeSubOpPass(bool withOptimizations);
+// withGPU: the query is lowered for the GPU (GPU execution mode), which prefers the GPU's join
+// structure (the open-addressing multimap).
+std::unique_ptr<mlir::Pass> createSpecializeSubOpPass(bool withOptimizations, bool withGPU = false);
 std::unique_ptr<mlir::Pass> createPullGatherUpPass();
 std::unique_ptr<mlir::Pass> createReuseLocalPass();
 //std::unique_ptr<mlir::Pass> createGlobalOptPass();

@@ -84,6 +84,11 @@ class SplitGenericScan : public mlir::RewritePattern {
       if (auto hashMultiMapType = mlir::dyn_cast_or_null<subop::HashMultiMapType>(scanOp.getState().getType())) {
          refType = subop::HashMultiMapEntryRefType::get(rewriter.getContext(), hashMultiMapType);
       }
+      if (auto oaMultiMapType = mlir::dyn_cast_or_null<subop::OAMultiMapType>(scanOp.getState().getType())) {
+         // Use the OA lookup-entry ref so the existing OA gather (leading-index EntryStorageHelper)
+         // reads members straight from a table slot pointer; the OA scan lowering yields slot ptrs.
+         refType = subop::LookupEntryRefType::get(rewriter.getContext(), oaMultiMapType);
+      }
 
       auto [refDef, refRef] = createColumn(refType, "scan", "ref");
       mlir::Value scanRefsOp = rewriter.create<subop::ScanRefsOp>(op->getLoc(), scanOp.getState(), refDef);

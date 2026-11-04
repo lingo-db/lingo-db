@@ -1236,6 +1236,12 @@ llvm::SmallVector<subop::Member> subop::CreateHashIndexedView::getWrittenMembers
 llvm::SmallVector<subop::Member> subop::CreateHashIndexedView::getReadMembers() {
    return llvm::SmallVector<Member>{getHashMember().getMember()};
 }
+llvm::SmallVector<subop::Member> subop::CreateOAMultiMap::getWrittenMembers() {
+   return llvm::SmallVector<Member>{getHashMember().getMember()}; //todo: hack
+}
+llvm::SmallVector<subop::Member> subop::CreateOAMultiMap::getReadMembers() {
+   return llvm::SmallVector<Member>{getHashMember().getMember()};
+}
 llvm::SmallVector<subop::Member> subop::MergeOp::getReadMembers() {
    return getThreadLocal().getType().getWrapped().getMembers().getMembers();
 }
@@ -1440,6 +1446,9 @@ void subop::ScanListOp::replaceColumns(subop::SubOpStateUsageTransformer& transf
 }
 mlir::Operation* subop::ScanListOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, subop::ColumnMapping& columnMapping) {
    auto newOp = builder.create<ScanListOp>(this->getLoc(), mapping.lookupOrDefault(getList()), columnMapping.clone(getElem()));
+   // Preserve the GPU buffering gate (set in RelAlgToSubOp): it marks scan_lists
+   // whose probe yields <=1 match, the only ones PullGatherUpPass may buffer.
+   if ((*this)->hasAttr("single_match")) newOp->setAttr("single_match", builder.getUnitAttr());
    mapResults(mapping, this->getOperation(), newOp.getOperation());
 
    return newOp;

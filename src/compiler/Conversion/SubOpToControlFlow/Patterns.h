@@ -91,11 +91,16 @@ void populateTablePatternsCPU(PatternRegistrar& patterns);
 void populateTablePatternsGPU(PatternRegistrar& patterns);
 void populateBufferPatternsCPU(PatternRegistrar& patterns);
 void populateBufferPatternsGPU(PatternRegistrar& patterns);
+void populateOAMultiMapPatternsCPU(PatternRegistrar& patterns);
+void populateOAMultiMapPatternsGPU(PatternRegistrar& patterns);
 void populateHashMapPatternsCPU(PatternRegistrar& patterns);
 void populateHashMultiMapPatternsCPU(PatternRegistrar& patterns);
+void populateHashMultiMapPatternsGPU(PatternRegistrar& patterns);
 void populateExternalHashIndexPatternsCPU(PatternRegistrar& patterns);
+void populateExternalHashIndexPatternsGPU(PatternRegistrar& patterns);
 void populateSortedViewPatternsCPU(PatternRegistrar& patterns);
 void populateViewsPatternsCPU(PatternRegistrar& patterns);
+void populateViewsPatternsGPU(PatternRegistrar& patterns);
 void populateContinuousViewPatternsCPU(PatternRegistrar& patterns);
 void populateHeapPatternsCPU(PatternRegistrar& patterns);
 void populatePreAggregationPatternsCPU(PatternRegistrar& patterns);
@@ -141,6 +146,16 @@ KernelLocalSlot resolveKernelLocalSlot(SubOpRewriter& rewriter, mlir::Value arra
 
 void implementBufferIteration(bool parallel, mlir::Value bufferIterator, mlir::Type entryType, mlir::Location loc, SubOpRewriter& rewriter, mlir::TypeConverter& typeConverter, mlir::Operation* op, std::function<void(SubOpRewriter& rewriter, mlir::Value)> fn); // Patterns/Buffer.cpp
 void implementAtomicReduce(subop::ReduceOp reduceOp, SubOpRewriter& rewriter, mlir::Value valueRef, ColumnMapping& mapping); // Patterns/Reduce.cpp
+// The view struct of an OA multimap (a join's hash table) as generated code reads it, by tuple
+// index: {ht, htMask, maxWalk, htSize, bytes, bloom, bloomMask}. Patterns/OAMultiMap.cpp
+namespace OAMultiMapView {
+constexpr unsigned ht = 0, htMask = 1, maxWalk = 2, bloom = 5, bloomMask = 6;
+}
+mlir::Value castToOAMultiMapView(SubOpRewriter& rewriter, mlir::Location loc, mlir::Value state);
+// The map's bloom prefilter: i1, false if no key hashing to `hashIdx` (index) can be in the map, so
+// the probe can skip the bucket walk. Always true when the build left the filter off.
+mlir::Value buildOABloomTest(SubOpRewriter& rewriter, mlir::Location loc, mlir::Value view, mlir::Value hashIdx);
+
 // Whether a state created on the host is moved to the device (a subop.state_context_switch uses
 // it): its create then builds the device runtime's struct instead of the host runtime's.
 inline bool isMovedToDevice(mlir::Operation* createOp) {

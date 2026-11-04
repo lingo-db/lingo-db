@@ -533,6 +533,11 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
                   std::string leftIndexName, rightIndexName;
                   bool leftCanUseIndex = isBaseRelationWithSelects(left, leftPath) && containsExactlyIndexColumns(binOp.getContext(), leftPath.top(), &predicateOperator.getPredicateBlock(), leftIndexName);
                   bool rightCanUseIndex = isBaseRelationWithSelects(right, rightPath) && containsExactlyIndexColumns(binOp.getContext(), rightPath.top(), &predicateOperator.getPredicateBlock(), rightIndexName);
+                  if (!options.indexJoins) {
+                     // The backend has no index-nested-loop join (PlannerOptions::indexJoins).
+                     leftCanUseIndex = false;
+                     rightCanUseIndex = false;
+                  }
                   bool isInnerJoin = mlir::isa<relalg::InnerJoinOp>(predicateOperator);
                   bool reversed = false;
                   prepareForHash(predicateOperator, cache);

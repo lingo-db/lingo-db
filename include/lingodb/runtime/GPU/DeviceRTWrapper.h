@@ -22,6 +22,8 @@ struct DeviceMemoryFuncs {
    static void threadSendToGPUSync(uint8_t* hostPtr, uint8_t* devicePtr, size_t numBytes);
    static void threadCopyFromGPUSync(uint8_t* hostPtr, uint8_t* devicePtr, size_t numBytes);
    static void initializeGrowingBufferOnCPU(uint8_t* growingBuffer, int32_t capacity, int32_t typeSize);
+   static uint8_t* createHashIndexedView(uint8_t* growingBuffer);
+   static uint8_t* createOpenAddressingMultiMap(uint8_t* growingBuffer, int32_t forceBloom);
    static void initGpuColumnBuilderOnCPU(uint8_t* builder, int32_t typeSize, VarLen32 typeDescr);
    static void createGpuResultBuilders(uint8_t* table, int32_t numColumns);
    static uint8_t* finishGpuResultBuilders(uint8_t* table, int32_t column);
