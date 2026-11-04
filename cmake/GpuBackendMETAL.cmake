@@ -51,6 +51,7 @@ function(lingodb_gpu_backend_targets)
             FlexibleBuffer.metal
             LazyJoinHashtable.metal
             OpenAddressingMultiMap.metal
+            PreAggregationHashTable.metal
             RTDeviceFuncsIface.metal
             Vector.metal
             ArrowFuncs.metal

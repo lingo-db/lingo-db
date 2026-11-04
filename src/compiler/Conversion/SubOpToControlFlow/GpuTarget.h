@@ -100,6 +100,12 @@ static constexpr int64_t kGpuMinRowsPerResultBuilder = 0;
 static constexpr bool kGpuRowIndexedResultTable = true;
 constexpr size_t gpuResultTableSize(size_t numColumns) { return gpuRT::GpuResultTable::sizeFor(numColumns); }
 constexpr size_t gpuResultCursorSize = sizeof(gpuRT::GpuResultCursor);
+// mergeFragmentsToHT tags the chain heads of the merged table with hash bits (PtrTagMatches).
+static constexpr bool kGpuPreAggrHtTaggedHeads = true;
+// Plain global accesses of a lock-guarded combine are coherent across blocks.
+static constexpr bool kGpuDeviceCoherentLockedCombine = false;
+// A db.add combine that reaches implementAtomicReduce takes the generic atomic RMW loop.
+static constexpr bool kGpuAtomicReduceRecognizesDbAdd = false;
 // The *_sync warp intrinsics name a lane mask that a diverged warp does not meet and hang (TPC-DS
 // q51), so warp collectives stay out of divergent contexts such as a nested-map body.
 static constexpr bool kGpuWarpCollectivesDivergenceSafe = false;

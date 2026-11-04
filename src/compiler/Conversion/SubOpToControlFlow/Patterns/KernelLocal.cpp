@@ -256,6 +256,12 @@ class MergeIntoOpLoweringGPU : public SubOpConversionPattern<subop::MergeIntoOp>
          EntryStorageHelper storageHelper(mergeIntoOp, simpleState.getMembers(), false, typeConverter);
          rewriter.atStartOf(mergeDeviceFuncBody, [&](SubOpRewriter& rewriter) {
             mlir::Value dst = mergeDeviceFuncBody->getArgument(0);
+            if (kGpuDeviceCoherentLockedCombine) {
+               // The global state is merged into by every thread block under one lock (see ReduceLock.cpp).
+               auto coherentDst = rewriter.create<util::GenericMemrefCastOp>(loc, dst.getType(), dst);
+               coherentDst->setAttr("device_coherent", mlir::UnitAttr::get(rewriter.getContext()));
+               dst = coherentDst;
+            }
             auto leftValues = storageHelper.getValueMap(dst, rewriter, loc);
             auto rightValues = storageHelper.getValueMap(mergeDeviceFuncBody->getArgument(1), rewriter, loc);
             std::vector<mlir::Value> args;

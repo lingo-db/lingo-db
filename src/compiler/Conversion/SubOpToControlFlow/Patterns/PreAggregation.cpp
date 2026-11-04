@@ -227,8 +227,14 @@ class PureLookupPreAggregationHtLowering : public SubOpTupleStreamConsumerConver
       Value htMask = unpacked[1];
       Value position = rewriter.create<arith::AndIOp>(loc, htMask, rewriter.create<arith::ShRUIOp>(loc, hashed, rewriter.create<mlir::arith::ConstantIndexOp>(loc, (rewriter.inGPUStep() ? gpuRT::PreAggregationHashtableFragment::outputShift : 6))));
       Value ptr = rewriter.create<util::LoadOp>(loc, bucketPtrType, ht, position);
-      Value tagMatches = rewriter.create<util::PtrTagMatches>(loc, rewriter.getI1Type(), ptr, hashed);
-      ptr = rewriter.create<util::UnTagPtr>(loc, ptr.getType(), ptr);
+      Value tagMatches;
+      if (!kGpuPreAggrHtTaggedHeads && rewriter.inGPUStep()) {
+         // The GPU merge stores plain chain heads: nothing to match and nothing to untag.
+         tagMatches = rewriter.create<arith::ConstantOp>(loc, rewriter.getIntegerAttr(rewriter.getI1Type(), 1));
+      } else {
+         tagMatches = rewriter.create<util::PtrTagMatches>(loc, rewriter.getI1Type(), ptr, hashed);
+         ptr = rewriter.create<util::UnTagPtr>(loc, ptr.getType(), ptr);
+      }
       Value trueValue = rewriter.create<arith::ConstantOp>(loc, rewriter.getIntegerAttr(rewriter.getI1Type(), 1));
       Value falseValue = rewriter.create<arith::ConstantOp>(loc, rewriter.getIntegerAttr(rewriter.getI1Type(), 0));
       auto ifOpOuter = rewriter.create<mlir::scf::IfOp>(

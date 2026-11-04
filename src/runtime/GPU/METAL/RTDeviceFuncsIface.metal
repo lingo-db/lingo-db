@@ -24,6 +24,15 @@ constant int32_t kSimdWidth = 32;
 
 void _mlir_ciface_acquireLock(device atomic_int* lock) { metalRT::acquire_lock(lock); }
 void _mlir_ciface_relLock(device atomic_int* lock) { metalRT::release_lock(lock); }
+
+// The GroupJoin's per-entry lock (subop.lock): an i32 in the entry, zeroed when the build inserts it.
+// Device scope: rows of every threadgroup aggregate into the one shared hashtable. The fences order
+// the lock against the combine but do not make plain device accesses coherent across threadgroups,
+// so MetalCEmitter emits the combine through coherent(device) (q13 with GroupJoins lost ~4% of its
+// count increments without).
+void _mlir_ciface_initEntryLock(device int8_t* lockPtr) {
+    atomic_store_explicit(reinterpret_cast<device atomic_int*>(lockPtr), 0, memory_order_relaxed);
+}
 // Non-blocking, like cudaRT's: the lowering retries in a simdgroup-uniform loop, because a lane
 // spinning on a lock its own simdgroup holds deadlocks.
 int32_t _mlir_ciface_tryAcquireEntryLock(device int8_t* lockPtr) {
@@ -262,6 +271,36 @@ void _mlir_ciface_warpBufferBoundsCheck(int32_t insertIdx) {
         os_log_default.log_fault("warpBufferBoundsCheck: insertIdx=%d out of bounds", insertIdx);
     }
 }
+
+// --- Pre-aggregation fragments ---
+
+void _mlir_ciface_PreAggregationHTFragConstruct(device int8_t* fragPtr, int32_t typeSize, int32_t nSlots, device int8_t* heapPtr) {
+    asFragment(fragPtr)->construct(reinterpret_cast<device metalRT::DeviceHeap*>(heapPtr), typeSize, nSlots);
+}
+void _mlir_ciface_PreAggregationHTFragConstructScratch(device int8_t* fragPtr, int32_t typeSize, int32_t nSlots, device int8_t* heapPtr) {
+    asFragment(fragPtr)->constructScratch(reinterpret_cast<device metalRT::DeviceHeap*>(heapPtr), typeSize, nSlots);
+}
+void _mlir_ciface_PreAggregationHTFragRebindCache(device int8_t* fragPtr, int32_t threadIdx, int32_t threadgroupSize, threadgroup atomic_uint* locks, threadgroup atomic_uint* scratchLocks) {
+    asFragment(fragPtr)->resetCache({locks, scratchLocks}, threadIdx, threadgroupSize);
+}
+
+device int8_t* _mlir_ciface_PreAggregationHTFragInsertWarp(device int8_t* fragPtr, int64_t hash) {
+    return reinterpret_cast<device int8_t*>(asFragment(fragPtr)->insertWarp(static_cast<uint64_t>(hash)));
+}
+// The divergent-context insert. cudaRT uses insertSingle because its insertWarp's warp collectives
+// wait for lanes that never arrive. Metal's insertWarp works on whichever lanes are active, while
+// insertSingle's growth lock would be contended by lanes of one simdgroup, which cannot spin on
+// each other.
+device int8_t* _mlir_ciface_PreAggregationHTFragInsertSingle(device int8_t* fragPtr, int64_t hash) {
+    return reinterpret_cast<device int8_t*>(asFragment(fragPtr)->insertWarp(static_cast<uint64_t>(hash)));
+}
+
+device int8_t* _mlir_ciface_PreAggregationHTFragCacheLoad(device int8_t* fragPtr, int64_t pos) {
+    return reinterpret_cast<device int8_t*>(asFragment(fragPtr)->loadCacheEntry(static_cast<int32_t>(pos)));
+}
+void _mlir_ciface_PreAggregationHTFragCachePublish(device int8_t* fragPtr, int64_t pos, device int8_t* entry) {
+    asFragment(fragPtr)->publishCacheEntry(static_cast<int32_t>(pos), reinterpret_cast<device Fragment::Entry*>(entry));
+}
 void _mlir_ciface_PreAggregationHTFragCacheAcquire() { Fragment::cacheAcquire(); }
 int64_t _mlir_ciface_PreAggregationHTFragCacheHashLoad(device int8_t* fragPtr, int64_t pos) {
     return static_cast<int64_t>(asFragment(fragPtr)->cacheHash(static_cast<int32_t>(pos)));
@@ -272,6 +311,57 @@ void _mlir_ciface_PreAggregationHTFragCacheHashStore(device int8_t* fragPtr, int
 
 device int8_t* _mlir_ciface_PreAggregationHTFragScratchSlot(device int8_t* fragPtr, int64_t hash, int32_t simdgroupId) {
     return reinterpret_cast<device int8_t*>(asFragment(fragPtr)->scratchSlotForHash(static_cast<uint64_t>(hash), simdgroupId));
+}
+int64_t _mlir_ciface_PreAggregationHTFragScratchLock(device int8_t* fragPtr, int64_t hash, int32_t simdgroupId) {
+    return asFragment(fragPtr)->scratchLockForHash(static_cast<uint64_t>(hash), simdgroupId);
+}
+// Claims an empty scratch slot by CASing its `next` from 0 to the "claiming" sentinel 1; the winner
+// then initializes and publishes it. cudaRT CASes the whole pointer; without 64-bit atomics this
+// CASes its low word, which is 1 for no real (8-byte aligned) entry, while the high word stays 0
+// from constructScratch. A spurious failure is a lost claim: the lane takes the shared path.
+int32_t _mlir_ciface_tryClaimScratchSlot(device int8_t* slot) {
+    uint32_t expected = 0u;
+    return atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint*>(slot), &expected, 1u, memory_order_relaxed, memory_order_relaxed) ? 1 : 0;
+}
+// 1 iff `next` is a published slot pointer, neither empty (0) nor being claimed (1).
+int32_t _mlir_ciface_scratchSlotPublished(device int8_t* next) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(next)) > 1ul ? 1 : 0;
+}
+// A scratch slot published by another lane of this simdgroup: cudaRT is ordered by the shuffle that
+// broadcast the leader's decision, Metal needs a fence before the slot's key and hash are read.
+void _mlir_ciface_PreAggregationHTFragScratchAcquire() {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_threadgroup);
+}
+
+int32_t _mlir_ciface_tryLockPreAggrHTEntry(int64_t token, thread uint32_t* failedAttempts, threadgroup atomic_uint* locks, threadgroup atomic_uint* scratchLocks) {
+    return Fragment::tryLockEntry(token, *failedAttempts, {locks, scratchLocks});
+}
+void _mlir_ciface_unlockPreAggrHTEntry(int64_t token, threadgroup atomic_uint* locks, threadgroup atomic_uint* scratchLocks) {
+    Fragment::unlockEntry(token, {locks, scratchLocks});
+}
+
+void _mlir_ciface_threadfenceBlock() {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_threadgroup);
+}
+
+void _mlir_ciface_PreAggregationHTFragMergeIntoLeft(device int8_t* lhsPtr, device int8_t* rhsPtr) {
+    asFragment(lhsPtr)->append(asFragment(rhsPtr));
+}
+
+// The merged hashtable's flat buffer of entry pointers, one per group.
+int32_t _mlir_ciface_getMergedHTBufferLen(device int8_t* htArg) {
+    return reinterpret_cast<device metalRT::PreAggregationHashtable*>(htArg)->buffer.getLen();
+}
+device int8_t* _mlir_ciface_getMergedHTBufferEntry(device int8_t* htArg, int32_t idx) {
+    device metalRT::Vec& chunks = reinterpret_cast<device metalRT::PreAggregationHashtable*>(htArg)->buffer.getChunks();
+    int32_t remaining = idx;
+    for (int32_t i = 0; i < chunks.size(); i++) {
+        if (remaining < chunks[i].numElements) {
+            return reinterpret_cast<device int8_t* device*>(chunks[i].ptr)[remaining];
+        }
+        remaining -= chunks[i].numElements;
+    }
+    return nullptr;
 }
 
 // --- Growing buffers ---
@@ -321,6 +411,32 @@ kernel void deviceWarmup(device const volatile uint4* hostRegion [[buffer(0)]],
                          uint3 numThreads [[threads_per_grid]]) {
     for (uint64_t i = tid.x; i < words; i += numThreads.x) {
         (void) hostRegion[i];
+    }
+}
+
+// Copies the state of slot 0 to slots 1..numSlots-1, one Word of one slot per thread, so that
+// neighbouring threads write neighbouring words.
+template <typename Word>
+static void fillSlotWords(device uint8_t* firstSlotState, uint64_t slotStride, uint64_t numSlots, uint64_t stateSize, uint64_t tid, uint64_t numThreads) {
+    const uint64_t words = stateSize / sizeof(Word);
+    device const Word* first = reinterpret_cast<device const Word*>(firstSlotState);
+    for (uint64_t i = words + tid; i < numSlots * words; i += numThreads) {
+        const uint64_t slot = i / words;
+        const uint64_t word = i - slot * words;
+        reinterpret_cast<device Word*>(firstSlotState + slot * slotStride)[word] = first[word];
+    }
+}
+kernel void fillSlots(device uint8_t* firstSlotState [[buffer(0)]],
+                      constant uint64_t& slotStride [[buffer(1)]],
+                      constant uint64_t& numSlots [[buffer(2)]],
+                      constant uint64_t& stateSize [[buffer(3)]],
+                      constant uint32_t& wordAligned [[buffer(4)]],
+                      uint3 tid [[thread_position_in_grid]],
+                      uint3 numThreads [[threads_per_grid]]) {
+    if (wordAligned) {
+        fillSlotWords<uint64_t>(firstSlotState, slotStride, numSlots, stateSize, tid.x, numThreads.x);
+    } else {
+        fillSlotWords<uint8_t>(firstSlotState, slotStride, numSlots, stateSize, tid.x, numThreads.x);
     }
 }
 } // namespace metalRT

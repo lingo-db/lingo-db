@@ -215,6 +215,14 @@ class LockLowering : public SubOpTupleStreamConsumerConversionPattern<subop::Loc
       auto& nestedBlock = lockOp.getNested().front();
       auto returnOp = mlir::cast<tuples::ReturnOp>(nestedBlock.getTerminator());
       ColumnMapping nestedMapping = mapping;
+      if (kGpuDeviceCoherentLockedCombine && rewriter.inGPUStep()) {
+         // The guarded combine reads and writes an entry that other thread blocks update under the
+         // same lock. On a runtime whose plain global accesses are only coherent within a block,
+         // its emitter turns accesses through a `device_coherent` cast into device-coherent ones.
+         auto coherentRef = rewriter.create<util::GenericMemrefCastOp>(loc, ref.getType(), ref);
+         coherentRef->setAttr("device_coherent", mlir::UnitAttr::get(rewriter.getContext()));
+         nestedMapping.define(lockOp.getRef(), coherentRef);
+      }
       llvm::SmallVector<mlir::Operation*> nestedOps;
       for (auto& op : nestedBlock) {
          if (&op == returnOp.getOperation()) break;

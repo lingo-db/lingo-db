@@ -50,6 +50,25 @@ void implementAtomicReduce(subop::ReduceOp reduceOp, SubOpRewriter& rewriter, ml
             atomicOperand = orIOp.getLhs();
          }
       }
+      // A reduce marked `atomic` can still hold a DB-dialect combine at this pass (db.add, not yet
+      // lowered to arith.*). On a runtime where the generic atomic RMW loop below can deadlock (a
+      // CAS loop on lock-step SIMD lanes without independent forward progress), it is mapped to an
+      // atomic add as well -- type-guarded, since a nullable or decimal value must not become a
+      // 32-bit atomic, and those keep the generic loop.
+      if constexpr (kGpuAtomicReduceRecognizesDbAdd) {
+         if (auto addDBOp = mlir::dyn_cast_or_null<db::AddOp>(defOp)) {
+            const bool atomicableTy = origElementType.isF32() || origElementType.isInteger(32);
+            mlir::Value other;
+            if (addDBOp.getLeft() == memberValue)
+               other = addDBOp.getRight();
+            else if (addDBOp.getRight() == memberValue)
+               other = addDBOp.getLeft();
+            if (other && atomicableTy) {
+               atomicKind = mlir::isa<mlir::FloatType>(origElementType) ? mlir::arith::AtomicRMWKind::addf : mlir::arith::AtomicRMWKind::addi;
+               atomicOperand = other;
+            }
+         }
+      }
       //todo: continue
    }
 
