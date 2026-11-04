@@ -151,6 +151,7 @@ class SubOpLoweringStep : public LoweringStep {
       }
       if (withGPU) {
          optSubOpPm.addPass(subop::createSplitToDevicesPass());
+         optSubOpPm.addNestedPass<mlir::func::FuncOp>(subop::createParallelizeGPUPass());
       }
       optSubOpPm.addPass(subop::createPrepareLoweringPass());
 #if ENABLE_REFCOUNT == 1

@@ -102,7 +102,9 @@ void handleExecutionStepGPU(PatternList& patterns, QueryLoweringState& queryStat
 
    for (auto [param, arg, isThreadLocal] : llvm::zip(step.getInputs(), step.getSubOps().front().getArguments(), step.getIsThreadLocal())) {
       mlir::Value input = mapping.lookup(param);
-      if (!mlir::cast<mlir::BoolAttr>(isThreadLocal).getValue()) {
+      if (!mlir::cast<mlir::BoolAttr>(isThreadLocal).getValue() || mlir::isa<subop::KernelLocalType>(param.getType())) {
+         // Non-local, or a GPU kernel-local handle: the array pointer flows into the kernel via the
+         // context tuple; the per-worker slot is resolved device-side in loadStepRequirements.
          rewriter.map(arg, input);
       } else {
          mlir::OpBuilder b(executionGroup);

@@ -1219,6 +1219,14 @@ llvm::SmallVector<subop::Member> subop::CreateArrayOp::getReadMembers() {
 llvm::SmallVector<subop::Member> subop::CreateArrayOp::getWrittenMembers() {
    return getRes().getType().getMembers().getMembers();
 }
+
+llvm::SmallVector<subop::Member> subop::MergeIntoOp::getReadMembers() {
+   return getKernelLocal().getType().getWrapped().getMembers().getMembers();
+}
+llvm::SmallVector<subop::Member> subop::MergeIntoOp::getWrittenMembers() {
+   return getKernelLocal().getType().getWrapped().getMembers().getMembers();
+}
+
 llvm::SmallVector<subop::Member> subop::CreateSortedViewOp::getWrittenMembers() {
    return mlir::cast<subop::BufferType>(getToSort().getType()).getMembers().getMembers();
 }
@@ -1320,7 +1328,11 @@ mlir::Operation* subop::ScatterOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IR
    return newOp;
 }
 llvm::SmallVector<subop::Member> subop::LookupOrInsertOp::getWrittenMembers() {
-   return mlir::cast<subop::State>(getState().getType()).getMembers().getMembers();
+   auto stateTy = getState().getType();
+   if (mlir::isa<subop::KernelLocalType>(stateTy)) {
+      stateTy = mlir::cast<subop::KernelLocalType>(stateTy).getWrapped();
+   }
+   return mlir::cast<subop::State>(stateTy).getMembers().getMembers();
 }
 mlir::Operation* subop::LookupOrInsertOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, subop::ColumnMapping& columnMapping) {
    auto newOp = builder.create<LookupOrInsertOp>(this->getLoc(), mapping.lookupOrDefault(getStream()), mapping.lookupOrDefault(getState()), columnMapping.remap(getKeys()), columnMapping.clone(getRef()));
@@ -1549,6 +1561,20 @@ void subop::MaterializeOp::updateStateType(subop::SubOpStateUsageTransformer& tr
       setMappingAttr(transformer.updateMapping(getMapping()));
    }
 }
+void subop::MergeIntoOp::replaceColumns(subop::SubOpStateUsageTransformer& transformer, tuples::Column* oldColumn, tuples::Column* newColumn) {
+   assert(false && "should not happen");
+}
+
+void subop::MergeIntoOp::updateStateType(subop::SubOpStateUsageTransformer& transformer, mlir::Value state, mlir::Type newType) {
+   mlir::Value val = getKernelLocal();
+   mlir::Value res = getGlobalState();
+   if (res == state) {
+      res.setType(newType);
+   } else {
+      val.setType(newType);
+   }
+}
+
 void subop::StateContextSwitchOp::replaceColumns(subop::SubOpStateUsageTransformer& transformer, tuples::Column* oldColumn, tuples::Column* newColumn) {
    assert(false && "should not happen");
 }
@@ -1572,7 +1598,15 @@ void subop::ExecutionStepOp::updateStateType(subop::SubOpStateUsageTransformer& 
    for (auto [i, a, isThreadLocal] : llvm::zip(getInputs(), getSubOps().getArguments(), getIsThreadLocal())) {
       if (i == state) {
          if (mlir::cast<mlir::BoolAttr>(isThreadLocal).getValue()) {
-            auto localType = mlir::cast<subop::ThreadLocalType>(newType).getWrapped();
+            // The flag marks an operand to be localized per worker. On CPU the
+            // wrapper is ThreadLocalType, on GPU it is KernelLocalType; in both
+            // cases the step body sees the unwrapped state type.
+            mlir::Type localType = newType;
+            if (auto tl = mlir::dyn_cast<subop::ThreadLocalType>(newType)) {
+               localType = tl.getWrapped();
+            } else if (auto kl = mlir::dyn_cast<subop::KernelLocalType>(newType)) {
+               localType = kl.getWrapped();
+            }
             transformer.updateValue(a, localType);
             a.setType(localType);
          } else {

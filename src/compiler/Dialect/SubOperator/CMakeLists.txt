@@ -23,6 +23,7 @@ add_mlir_dialect_library(MLIRSubOperator
         Transforms/MemoryMgmtPass.cpp
         Transforms/CommonPipelineElimination.cpp
         #GPU Passes:
+        Transforms/ParallelizeGPUPass.cpp
         Transforms/SplitToDevicesPass.cpp
 
         ADDITIONAL_HEADER_DIRS

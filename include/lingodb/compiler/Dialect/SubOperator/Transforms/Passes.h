@@ -18,6 +18,9 @@ std::unique_ptr<mlir::Pass> createInlineNestedMapPass();
 std::unique_ptr<mlir::Pass> createPrepareLoweringPass();
 std::unique_ptr<mlir::Pass> createMemoryMgmtPass();
 std::unique_ptr<mlir::Pass> createCommonPiplineEliminationPass();
+
+//GPU-related passes
+std::unique_ptr<mlir::Pass> createParallelizeGPUPass();
 std::unique_ptr<mlir::Pass> createSplitToDevicesPass();
 
 void registerSubOpTransformations();

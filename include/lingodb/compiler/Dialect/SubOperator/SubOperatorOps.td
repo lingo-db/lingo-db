@@ -185,6 +185,14 @@ def DataMovementDirection: I32EnumAttr<"DataMovementDirection", "An attribute to
 }
 
 
+def KernelLocalityLvl: I32EnumAttr<"KernelLocalityLvl", "Indicate residency within GPU hierarchy",
+    [
+        I32EnumAttrCase<"thread", 0>,
+        I32EnumAttrCase<"warp", 1>,
+        I32EnumAttrCase<"thread_block", 2>
+    ]> {
+    let cppNamespace = "::lingodb::compiler::dialect::subop";
+}
 
 //===----------------------------------------------------------------------===//
 // Types
@@ -193,6 +201,12 @@ def DataMovementDirection: I32EnumAttr<"DataMovementDirection", "An attribute to
 class SubOperator_Type<string name, string typeMnemonic, list<Trait> traits = []> : TypeDef<SubOperator_Dialect, name,traits> {
     let mnemonic = typeMnemonic;
 }
+def KernelLocal : SubOperator_Type<"KernelLocal", "kernel_local"> {
+    let summary = "Wraps any \"global\" State to mark as local within a kernel";
+    let parameters = (ins "State":$wrapped, "KernelLocalityLvl":$locality);
+    let assemblyFormat = "`<` $wrapped `,` $locality `>`";
+}
+
 def ThreadLocal : SubOperator_Type<"ThreadLocal", "thread_local"> {
     let summary = "wrapper around any State that makes it thread local";
     let parameters = (ins "State":$wrapped);
@@ -507,6 +521,28 @@ def SetResultOp : SubOperator_Op<"set_result"> {
     let arguments = (ins I32Attr:$result_id, AnyType : $state);
     let assemblyFormat = [{ $result_id $state `:` type($state)  attr-dict }];
 }
+def CreateKernelLocalOp : SubOperator_Op<"create_kernel_local", [Pure]> {
+    let summary = "create new kernel local";
+    let arguments = (ins KernelLocalityLvl : $locality);
+    let results = (outs KernelLocal : $res);
+    let regions = (region AnyRegion:$initFn);
+    let assemblyFormat = [{ type($res) $locality (`initial` `:` $initFn^)? attr-dict }];
+}
+def MergeIntoOp : SubOperator_Op<"merge_kernel_local_into", [SubOperator,DeclareOpInterfaceMethods<StateUsingSubOperator>]> {
+  let summary = "merges kernel local results into global ";
+  // $locality records the locality level of $kernelLocal so this op can be lowered
+  // in a *separate* merge step where $kernelLocal is only a step block argument
+  // (and the defining CreateKernelLocalOp is not directly reachable).
+  let arguments = (ins AnyType : $globalState, KernelLocal: $kernelLocal, DefaultValuedAttr<KernelLocalityLvl, "KernelLocalityLvl::thread_block"> : $locality);
+  let extraClassDeclaration = [{
+    llvm::SmallVector<Member> getWrittenMembers();
+    llvm::SmallVector<Member> getReadMembers();
+  }];
+  let regions = (region AnyRegion:$combineFn,AnyRegion:$eqFn);
+  let assemblyFormat = [{ type($res)  attr-dict }];
+  let assemblyFormat = [{ $kernelLocal `into` $globalState`:` type($kernelLocal) `->` type($globalState) (`combine` `:` $combineFn^)? (`eq` `:` $eqFn^)? attr-dict }];
+}
+
 def CreateThreadLocalOp : SubOperator_Op<"create_thread_local", [Pure]> {
     let summary = "create new thread local";
     let results = (outs ThreadLocal : $res);
