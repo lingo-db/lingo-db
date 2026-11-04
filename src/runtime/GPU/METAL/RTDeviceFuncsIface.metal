@@ -189,6 +189,13 @@ device int8_t* _mlir_ciface_deviceHeapAlloc(device int8_t* heapArg, int64_t numB
     return reinterpret_cast<device int8_t*>(metalRT::heapAlloc(reinterpret_cast<device metalRT::DeviceHeap*>(heapArg), static_cast<uint64_t>(numBytes)));
 }
 
+// IntegerRuntime::round*: rounding an integer to a non-negative number of decimal places is the
+// identity (cudaRT: MathFuncs.cu).
+int64_t _mlir_ciface_intRuntime_round64(int64_t value, int64_t) { return value; }
+int32_t _mlir_ciface_intRuntime_round32(int32_t value, int64_t) { return value; }
+int16_t _mlir_ciface_intRuntime_round16(int16_t value, int64_t) { return value; }
+int8_t _mlir_ciface_intRuntime_round8(int8_t value, int64_t) { return value; }
+
 namespace metalRT {
 // Dispatched once by MetalMemoryManager::warmUpDevice(): reads every 16-byte word of the host region
 // uploaded so far.

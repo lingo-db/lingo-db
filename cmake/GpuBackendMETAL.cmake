@@ -53,6 +53,7 @@ function(lingodb_gpu_backend_targets)
             Vector.metal
             ArrowFuncs.metal
             StringFuncs.metal
+            DateFuncs.metal
     )
     set(METAL_RT_AIR_FILES "")
     foreach (METAL_SRC ${METAL_RT_SOURCES})
