@@ -11,6 +11,7 @@
 #include "lingodb/runtime/GPU/METAL/MetalMemoryManager.h"
 #include "lingodb/runtime/GPU/METAL/OpenAddressingMultiMap.h"
 #include "lingodb/runtime/GPU/METAL/PreAggregationHashTable.h"
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -19,6 +20,11 @@
 #include <arrow/buffer.h>
 #include <arrow/type.h>
 namespace runtime = lingodb::runtime;
+
+// ── GpuColumnBuilder result materialization ──────────────────────────────────
+// Like cudaRT's, except that the device-written pointers are GPU virtual addresses, which
+// MetalUnifiedHeap::toHost rebases.
+namespace {
 // Copies the first `numElements` elements of `buffer` (elemSize bytes each) to `dst`.
 void copyElements(runtime::MetalMemoryManager& mm, metalRT::FlexibleBuffer& buffer, uint8_t* dst, int64_t numElements, int64_t elemSize) {
    const int32_t numChunks = buffer.numChunks();
@@ -100,11 +106,15 @@ std::shared_ptr<arrow::Array> arrowArrayFrom(runtime::MetalMemoryManager& mm, me
    offsetData[numRows] = static_cast<int32_t>(numBytes);
    return arrow::MakeArray(arrow::ArrayData::Make(type, numRows, {bitmap, std::move(offsets), std::move(data)}, nullCount));
 }
+} // namespace
 
 void runtime::DeviceMemoryFuncs::initGpuColumnBuilderOnCPU(uint8_t* builder, int32_t typeSize, runtime::VarLen32 typeDescr) {
    static_assert(sizeof(runtime::VarLen32) == sizeof(metalRT::GpuColumnBuilder::typeDescrRaw));
    new (builder) metalRT::GpuColumnBuilder(MetalMemoryManager::current().heap().deviceHeapOnDevice(), typeSize, reinterpret_cast<const uint8_t*>(&typeDescr));
 }
+
+// As cudaRT's mgpu_result_builders_create: one builder per resident simdgroup, here per column,
+// each a copy of the column's template.
 void runtime::DeviceMemoryFuncs::createGpuResultBuilders(uint8_t* table, int32_t numColumns) {
    auto& mm = MetalMemoryManager::current();
    auto* header = reinterpret_cast<metalRT::GpuResultBuilders*>(table);

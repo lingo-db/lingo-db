@@ -20,6 +20,166 @@ static device metalRT::GrowingBuffer* asGrowingBuffer(device int8_t* p) { return
 
 constant int32_t kSimdWidth = 32;
 
+// --- Locks ---
+
+void _mlir_ciface_acquireLock(device atomic_int* lock) { metalRT::acquire_lock(lock); }
+void _mlir_ciface_relLock(device atomic_int* lock) { metalRT::release_lock(lock); }
+// Non-blocking, like cudaRT's: the lowering retries in a simdgroup-uniform loop, because a lane
+// spinning on a lock its own simdgroup holds deadlocks.
+int32_t _mlir_ciface_tryAcquireEntryLock(device int8_t* lockPtr) {
+    int expected = 0;
+    if (!metalRT::compareExchangeStrong(reinterpret_cast<device atomic_int*>(lockPtr), expected, 1)) return 0;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    return 1;
+}
+void _mlir_ciface_releaseEntryLock(device int8_t* lockPtr) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    atomic_store_explicit(reinterpret_cast<device atomic_int*>(lockPtr), 0, memory_order_relaxed);
+}
+
+// --- Simdgroup primitives ---
+// cudaRT's warp intrinsics. MSL's simd_* reduce over the active lanes, which is what the callers'
+// full masks and __activemask() mean there. Lane masks are 32 bits (kGpuLaneMaskBits).
+
+static uint32_t leaderLane(int32_t mask) { return ctz(static_cast<uint32_t>(mask)); }
+
+// __match_any_sync(__activemask(), key): the active lanes whose key equals this lane's. One round per
+// distinct key; a lane leaves only after its own group's ballot, so every ballot sees its whole group.
+static int32_t matchAny(uint64_t key) {
+    uint32_t mask = 0;
+    bool done = false;
+    while (!done) {
+        const bool inGroup = key == metalRT::simdBroadcastFirst(key);
+        const uint32_t groupBits = static_cast<uint32_t>(static_cast<simd_vote::vote_t>(simd_ballot(inGroup)));
+        if (inGroup) {
+            mask = groupBits;
+            done = true;
+        }
+    }
+    return static_cast<int32_t>(mask);
+}
+
+void _mlir_ciface_syncWarp() { simdgroup_barrier(mem_flags::mem_device); }
+bool _mlir_ciface_anySyncAll(bool predicate) { return simd_any(predicate); }
+int32_t _mlir_ciface_warpMaterializedCount(bool predicate) {
+    return static_cast<int32_t>(popcount(static_cast<uint64_t>(static_cast<simd_vote::vote_t>(simd_ballot(predicate)))));
+}
+int32_t _mlir_ciface_warpAnyPending(int32_t pending) { return simd_any(pending != 0) ? 1 : 0; }
+// 1 iff this lane is the lowest still-pending lane of its group `mask`: one lane per group per turn.
+int32_t _mlir_ciface_warpGroupActive(int32_t mask, int32_t pending, int32_t simdLaneIdx) {
+    const uint32_t group = static_cast<uint32_t>(mask) & static_cast<uint32_t>(static_cast<simd_vote::vote_t>(simd_ballot(pending != 0)));
+    return group != 0u && static_cast<uint32_t>(simdLaneIdx) == ctz(group) ? 1 : 0;
+}
+// The lowering computes a group's mask once and passes the same value to the leader test and the
+// broadcast, as on cudaRT: the active set may differ between the two calls.
+int32_t _mlir_ciface_warpAggGroupMask(int64_t hash) { return matchAny(static_cast<uint64_t>(hash)); }
+int32_t _mlir_ciface_warpAggGroupMaskPtr(device int8_t* ptr) { return matchAny(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr))); }
+int32_t _mlir_ciface_warpIsLeaderMask(int32_t mask, int32_t simdLaneIdx) {
+    return static_cast<uint32_t>(simdLaneIdx) == leaderLane(mask) ? 1 : 0;
+}
+int32_t _mlir_ciface_warpBroadcastMask(int32_t mask, int32_t val) {
+    return simd_shuffle(val, static_cast<ushort>(leaderLane(mask)));
+}
+device int8_t* _mlir_ciface_warpBroadcastPtrMask(int32_t mask, device int8_t* val) {
+    return metalRT::simdShuffle(val, static_cast<ushort>(leaderLane(mask)));
+}
+
+// --- Merging kernel-local states into the global state ---
+// Thread states sit one slot apart per lane, simdgroup states one slot apart per simdgroup.
+
+typedef void (*MergeFn)(device int8_t*, device int8_t*);
+
+void _mlir_ciface_mergeThreadToWarp(device int8_t* myThreadLocalState, MergeFn mergeFn, int32_t typeSize, int simdgroupSize, int threadIdx) {
+    const int simdlaneIdx = threadIdx % simdgroupSize;
+    simdgroup_barrier(mem_flags::mem_device);
+    for (int offset = simdgroupSize / 2; offset > 0; offset /= 2) {
+        if (simdlaneIdx < offset) {
+            mergeFn(myThreadLocalState, myThreadLocalState + (ptrdiff_t) offset * typeSize);
+        }
+        simdgroup_barrier(mem_flags::mem_device);
+    }
+}
+
+// --- Table scans ---
+
+// Threadgroup-collective work stealing. The counter is a per-launch device int from the step's
+// context (cudaRT: a __device__ global); thread 0 takes the next batch and broadcasts it in `slot`.
+// The leading barrier keeps thread 0's next write from overtaking a slow simdgroup's read of this
+// one, which would scan the next batch instead of its own share (cudaRT has the same barrier);
+// AGX schedules a threadgroup's simdgroups independently enough to hit it under load. Every thread
+// calls this every iteration, so the barriers are uniform.
+int32_t _mlir_ciface_StealBatch(device int8_t* counterPtr, threadgroup int* slot, int threadIdx) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (threadIdx == 0) {
+        *slot = atomic_fetch_add_explicit(reinterpret_cast<device atomic_int*>(counterPtr), 1, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return *slot;
+}
+
+int32_t _mlir_ciface_getRoundedBatchLength(int32_t batchLength, int32_t threadgroupSize) {
+    return (batchLength + threadgroupSize - 1) / threadgroupSize * threadgroupSize;
+}
+
+// --- Warp buffers (subop.buffering) ---
+// Each simdgroup stages up to 2*32 tuples before processing them together. The tuples live in a
+// per-threadgroup slice of device scratch below `__mtl_heap` (cudaRT: the global bufferSpace; MSL has
+// no mutable program-scope device memory), the fill levels in the threadgroup array
+// __mtl_warpBufCounters (cudaRT: extern __shared__).
+
+constant int32_t kMaxSimdgroupsPerThreadgroup = 32;
+// Must match MetalUnifiedHeap::kWarpBufferSliceBytes and kWarpScratchBytes.
+constant int64_t kWarpBufferSliceBytes = 384LL * 1024;
+constant int64_t kWarpScratchBytes = 256LL * kWarpBufferSliceBytes;
+
+device int8_t* _mlir_ciface_getSmemPtr(int32_t threadgroupIdx, device int8_t* heapPtr) {
+    return heapPtr - kWarpScratchBytes + (int64_t) threadgroupIdx * kWarpBufferSliceBytes;
+}
+device int8_t* _mlir_ciface_getWarpBufferPtr(device int8_t* baseOffset, int32_t bufferItemSize, int32_t simdgroupId) {
+    return baseOffset + (int64_t) bufferItemSize * simdgroupId * 2 * kSimdWidth;
+}
+int32_t _mlir_ciface_getWarpBufferSize(int32_t itemSize, int32_t blockDim) {
+    return itemSize * 2 * kSimdWidth * ((blockDim + kSimdWidth - 1) / kSimdWidth);
+}
+
+static threadgroup atomic_int* warpBufferOffset(int32_t bufferNum, threadgroup atomic_int* counters, int32_t simdgroupId) {
+    return &counters[bufferNum * kMaxSimdgroupsPerThreadgroup + simdgroupId];
+}
+int32_t _mlir_ciface_warpBufferOffsetLoad(int32_t bufferNum, threadgroup atomic_int* counters, int32_t simdgroupId) {
+    return atomic_load_explicit(warpBufferOffset(bufferNum, counters, simdgroupId), memory_order_relaxed);
+}
+void _mlir_ciface_warpBufferOffsetStore(int32_t bufferNum, int32_t value, threadgroup atomic_int* counters, int32_t simdgroupId) {
+    atomic_store_explicit(warpBufferOffset(bufferNum, counters, simdgroupId), value, memory_order_relaxed);
+}
+// The calling lane's slot in its simdgroup's buffer `bufferNum`. The active lanes reserve their slots
+// with one atomic on the fill level, because several lane-waves of one simdgroup reach a divergent
+// buffering sink for one scan iteration (a plain read-modify-write dropped join output rows on
+// cudaRT's q9).
+int32_t _mlir_ciface_warpBufferReserveSlot(int32_t bufferNum, threadgroup atomic_int* counters, int32_t simdgroupId) {
+    const int32_t count = static_cast<int32_t>(simd_sum(1u));
+    uint32_t base = 0;
+    if (simd_is_first()) {
+        base = static_cast<uint32_t>(atomic_fetch_add_explicit(warpBufferOffset(bufferNum, counters, simdgroupId), count, memory_order_relaxed));
+    }
+    return static_cast<int32_t>(simd_broadcast_first(base) + simd_prefix_exclusive_sum(1u));
+}
+// (this lane's index among the active lanes << 32) | the active lane count.
+int64_t _mlir_ciface_reserveWarpBufferSlot() {
+    const uint32_t activeLaneIndex = simd_prefix_exclusive_sum(1u);
+    const uint32_t activeLaneCount = simd_sum(1u);
+    return (static_cast<int64_t>(activeLaneIndex) << 32) | static_cast<int64_t>(activeLaneCount);
+}
+bool _mlir_ciface_shouldProcessWarpBuffer(int32_t bufferOffset, int32_t batchLengthRounded, int32_t rowIndex, int32_t simdLaneIdx) {
+    return bufferOffset >= kSimdWidth || (rowIndex >= batchLengthRounded && simdLaneIdx < bufferOffset);
+}
+// Only single-match probes are buffered, so a simdgroup never overflows its buffer unless that
+// property was stamped wrongly: fail loud instead of overwriting the next simdgroup's tuples.
+void _mlir_ciface_warpBufferBoundsCheck(int32_t insertIdx) {
+    if (insertIdx >= 2 * kSimdWidth) {
+        os_log_default.log_fault("warpBufferBoundsCheck: insertIdx=%d out of bounds", insertIdx);
+    }
+}
+
 // --- Other ---
 
 // util.alloca's per-thread device scratch (MSL has no alloca, and thread-space locals cannot be

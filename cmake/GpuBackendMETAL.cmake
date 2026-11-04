@@ -48,7 +48,10 @@ function(lingodb_gpu_backend_targets)
     set(METAL_RT_DIR "${PROJECT_SOURCE_DIR}/src/runtime/GPU/METAL")
     set(METAL_RT_SOURCES
             DeviceHeap.metal
+            FlexibleBuffer.metal
             RTDeviceFuncsIface.metal
+            Vector.metal
+            ArrowFuncs.metal
             StringFuncs.metal
     )
     set(METAL_RT_AIR_FILES "")
