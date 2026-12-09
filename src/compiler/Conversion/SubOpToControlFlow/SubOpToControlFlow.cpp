@@ -33,6 +33,8 @@ PatternList getGPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    PatternList patterns;
    PatternRegistrar registrar(patterns, typeConverter, ctxt);
    populateBackendPatternsGPU(registrar);
+   populateTablePatternsGPU(registrar);
+   populateTupleStreamPatternsGPU(registrar);
    return patterns;
 }
 // The wrapper of a GPU step: the callback (batch*, numBatches, context*, gridDim.x, blockDim.x,
@@ -293,6 +295,7 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
    auto cpuPatternList = getCPUPatternList(typeConverter, ctxt);
    auto gpuPatternList = getGPUPatternList(typeConverter, ctxt);
    llvm::SmallVector<mlir::Operation*> toRemove;
+   llvm::SmallVector<mlir::Attribute> gpuTableScans;
    module->walk([&](subop::ExecutionGroupOp executionGroup) { // walk over "queries"
       mlir::IRMapping mapping;
       QueryLoweringState queryState; // shared by this query's steps, freed at its end
@@ -341,6 +344,10 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
          results.push_back(mapping.lookup(i));
       }
       executionGroup.replaceAllUsesWith(results);
+      for (auto& [description, members] : queryState.gpuTableScans) {
+         mlir::Builder b(ctxt);
+         gpuTableScans.push_back(b.getStrArrayAttr({llvm::StringRef(description), llvm::StringRef(members)}));
+      }
       toRemove.push_back(executionGroup);
       return mlir::WalkResult::skip();
    });
@@ -348,6 +355,9 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
       op->dropAllReferences();
       op->dropAllDefinedValueUses();
       op->erase();
+   }
+   if (!gpuTableScans.empty()) {
+      module->setAttr(subop::gpuTableScansAttrName, mlir::ArrayAttr::get(ctxt, gpuTableScans));
    }
    llvm::SmallVector<mlir::Operation*> defs;
    for (auto& op : module.getBody()->getOperations()) {

@@ -8,6 +8,8 @@ struct PlannerOptions {
    // A GroupJoin computes its any/min/max aggregates over a build-side column on the build side,
    // from the one build row of the group, instead of on every probe row.
    bool buildSideGroupJoinAggregates = false;
+   // A selection on a base table may become a restriction that the table scan applies.
+   bool baseTableRestrictions = true;
 };
 } // namespace lingodb::compiler::dialect::relalg
 #endif //LINGODB_COMPILER_DIALECT_RELALG_PLANNEROPTIONS_H

@@ -80,6 +80,7 @@ void populateResultTablePatternsCPU(PatternRegistrar& patterns);
 void populateSimpleStatePatternsCPU(PatternRegistrar& patterns);
 void populateThreadLocalPatternsCPU(PatternRegistrar& patterns);
 void populateTablePatternsCPU(PatternRegistrar& patterns);
+void populateTablePatternsGPU(PatternRegistrar& patterns);
 void populateBufferPatternsCPU(PatternRegistrar& patterns);
 void populateHashMapPatternsCPU(PatternRegistrar& patterns);
 void populateHashMultiMapPatternsCPU(PatternRegistrar& patterns);
@@ -93,6 +94,7 @@ void populatePreAggregationPatternsCPU(PatternRegistrar& patterns);
 void addPreAggrFragmentLookupPatternCPU(PatternRegistrar& patterns);
 void populateReducePatternsCPU(PatternRegistrar& patterns);
 void populateTupleStreamPatternsCPU(PatternRegistrar& patterns);
+void populateTupleStreamPatternsGPU(PatternRegistrar& patterns);
 // The GPU backend's own patterns, registered FIRST into the GPU list: a backend whose runtime needs
 // a different lowering of some op registers a pattern for it here, and it takes precedence over the
 // generic GPU pattern for that op. Defined by a plugged-in GPU backend (one of its
@@ -101,6 +103,27 @@ void populateBackendPatternsGPU(PatternRegistrar& patterns);
 
 void implementBufferIteration(bool parallel, mlir::Value bufferIterator, mlir::Type entryType, mlir::Location loc, SubOpRewriter& rewriter, mlir::TypeConverter& typeConverter, mlir::Operation* op, std::function<void(SubOpRewriter& rewriter, mlir::Value)> fn); // Patterns/Buffer.cpp
 void implementAtomicReduce(subop::ReduceOp reduceOp, SubOpRewriter& rewriter, mlir::Value valueRef, ColumnMapping& mapping); // Patterns/Reduce.cpp
+inline std::pair<mlir::Value, mlir::Value> getGPUScanStartStep(SubOpRewriter& rewriter, mlir::Location loc, bool batchToGPU = false) {
+   mlir::Value blockDimX = rewriter.create<mlir::gpu::BlockDimOp>(loc, mlir::gpu::Dimension::x);
+   mlir::Value threadIdxX = rewriter.create<mlir::gpu::ThreadIdOp>(loc, mlir::gpu::Dimension::x);
+   blockDimX = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), blockDimX);
+   threadIdxX = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), threadIdxX);
+
+   mlir::Value start, step;
+   if (batchToGPU) { // one batch maps to the entire "GPU": start=globalTID, step=numThreads
+      mlir::Value blockIdxX = rewriter.create<mlir::gpu::BlockIdOp>(loc, mlir::gpu::Dimension::x);
+      blockIdxX = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), blockIdxX);
+      mlir::Value gridDimX = rewriter.create<mlir::gpu::GridDimOp>(loc, mlir::gpu::Dimension::x);
+      gridDimX = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), gridDimX);
+      start = rewriter.create<mlir::arith::MulIOp>(loc, blockIdxX, blockDimX);
+      start = rewriter.create<mlir::arith::AddIOp>(loc, start, threadIdxX);
+      step = rewriter.create<mlir::arith::MulIOp>(loc, gridDimX, blockDimX);
+   } else { // one batch per thread block (i.e., SM)
+      start = threadIdxX;
+      step = blockDimX;
+   }
+   return {start, step};
+}
 
 // Fills the (still empty) body of a row comparator `fn`: (i8* left, i8* right) -> i1. It loads the
 // `sortBy` members of both rows and inlines `compare`, the region of a sort or heap op that takes

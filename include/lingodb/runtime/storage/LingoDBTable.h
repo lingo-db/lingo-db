@@ -4,11 +4,56 @@
 #include "TableStorage.h"
 #include "lingodb/catalog/TableCatalogEntry.h"
 
-#include <functional>
-#include <string>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <vector>
+namespace arrow {
+class Schema;
+} // namespace arrow
+namespace lingodb::runtime {
+class ExecutionContext;
+} // namespace lingodb::runtime
 namespace lingodb::runtime {
 class LingoDBTable : public TableStorage {
    public:
+   struct GPUCachePublic {
+      // device pointers (host-visible) to arrays used by kernels
+      uint8_t** buffersGPUPtr = nullptr; // device allocation that contains array of device pointers
+      ArrayView* arrayViewsGPU = nullptr; // device allocation for ArrayView structures
+      const ArrayView** arrayViewsGpuPtr = nullptr; // device allocation for array of pointers to ArrayView
+      BatchView* batchViewsGpuPtr = nullptr; // device allocation for BatchView structures
+      // Host mirror of the device array behind buffersGPUPtr: one device pointer per Arrow buffer,
+      // ordered [chunk][column][buffer]. A column's data buffers stay null until a scan needs the
+      // column (ensureColumnsOnGPU); columnBufferStart[chunk * nColumns + column] is the index of
+      // its first buffer.
+      std::vector<uint8_t*> buffers;
+      std::vector<size_t> columnBufferStart;
+      // Per column: the DeviceMemoryManager query in which its buffers were last fetched (0 = never).
+      // The buffers are only guaranteed to stay on the device for that query.
+      std::vector<uint64_t> columnFetchedInQuery;
+      // The DeviceMemoryManager query that allocated the device metadata arrays.
+      uint64_t createdInQuery = 0;
+      size_t nBuffers = 0;
+      size_t nColumns = 0;
+      size_t nBatchViews = 0;
+
+      // Per-projection device metadata, memoized across scans.
+      //
+      // The two arrays a GPU scan hands to its kernel -- the ArrayView* array for the projected
+      // columns and the BatchView array indexing into it -- depend only on (table, column set).
+      // They were nevertheless rebuilt on the host, re-uploaded with two moveToDevice copies and a
+      // blocking syncStream, and freed again on EVERY scan of EVERY query (~0.1 ms per lineorder
+      // scan at SF10, since the cost is proportional to the batch count). Memoize them here instead;
+      // they live as long as the rest of the GPU cache and are released by freeGPUCache().
+      struct Projection {
+         const ArrayView** arrayViewsGpuPtr = nullptr;
+         BatchView* batchViewsGpuPtr = nullptr;
+      };
+      std::mutex mutex; // guards everything in this cache
+      std::map<std::vector<size_t>, Projection> projections;
+   };
+
    class TableChunk {
       std::shared_ptr<arrow::RecordBatch> internalData;
       size_t startRowId;
@@ -32,6 +77,7 @@ class LingoDBTable : public TableStorage {
    };
 
    private:
+   std::unique_ptr<GPUCachePublic> gpuCache;
    bool persist;
    std::string fileName;
    std::string dbDir;
@@ -86,8 +132,24 @@ class LingoDBTable : public TableStorage {
    void append(const std::shared_ptr<arrow::Table>& toAppend) override;
    static std::unique_ptr<LingoDBTable> create(const catalog::CreateTableDef& def);
    std::pair<const TableChunk*, size_t> getByRowId(size_t rowId) const;
+   auto& rawData() const {
+      return tableData;
+   }
 
    std::shared_ptr<arrow::DataType> getColumnStorageType(std::string_view columnName) const override;
+
+   // Makes the given columns scannable on the GPU: uploads the table's scan metadata once, and
+   // the columns' data unless the running query already fetched it. Columns of earlier queries are
+   // evicted when the device fills up.
+   void ensureColumnsOnGPU(ExecutionContext& ctx, const std::vector<size_t>& colIds);
+   // Device BatchView array (one entry per table chunk) for a scan of colIds; built and uploaded
+   // on first use, then memoized. The columns must be on the GPU (ensureColumnsOnGPU).
+   const GPUCachePublic::Projection& getGPUProjection(ExecutionContext& ctx, const std::vector<size_t>& colIds);
+   bool isPreloadedToGPU() const { return (bool) gpuCache; }
+   const GPUCachePublic* getGPUCache() const { return gpuCache.get(); }
+   GPUCachePublic* getGPUCacheMutable() { return gpuCache.get(); }
+   size_t getNumColumns() const;
+   void freeGPUCache();
 };
 } // namespace lingodb::runtime
 

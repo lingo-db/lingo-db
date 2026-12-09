@@ -1,13 +1,11 @@
 #include "lingodb/execution/LLVMBackends.h"
 
-#include "lingodb/compiler/Conversion/SubOpToControlFlow/SubOpToControlFlowPass.h"
 #include "lingodb/compiler/Conversion/UtilToLLVM/Passes.h"
 #include "lingodb/compiler/Dialect/util/FunctionHelper.h"
 #include "lingodb/compiler/helper.h"
 #include "lingodb/execution/BackendPasses.h"
 #include "lingodb/execution/Error.h"
 #include "lingodb/execution/Instrumentation.h"
-#include "lingodb/runtime/DataSourceIteration.h"
 #include "lingodb/runtime/GPU/Properties.h"
 #include "lingodb/utility/Setting.h"
 #include "lingodb/utility/Tracer.h"
@@ -998,9 +996,6 @@ class GPULLVMBackend : public execution::ExecutionBackend {
       // Barrier against the previous query's in-flight async GPU work/frees before this query's
       // kernels launch (see mgpu_sync_device_between_queries). Outside the timed region below.
       mgpu_sync_device_between_queries();
-      // Columns cached on the device by earlier queries may now be evicted to make room; this
-      // query's scanned tables are fetched (uploaded, unless still cached) and pinned.
-      executionContext->getGPUMemManager().beginQuery();
       // Preload (load + cache) every code object this query launches BEFORE the timed region, so the
       // fixed ~16ms-per-module hipModuleLoadData does not land on the kernel critical path / inside
       // the reported execution and kernel times. The in-execution launches then hit the wrapper's

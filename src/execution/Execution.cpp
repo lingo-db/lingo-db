@@ -14,6 +14,7 @@
 #include "lingodb/execution/BaselineBackend.h"
 #include "lingodb/execution/CBackend.h"
 #include "lingodb/execution/LLVMBackends.h"
+#include "lingodb/runtime/DataSourceIteration.h"
 #include "lingodb/runtime/ExternalDataSourceProperty.h"
 #include "lingodb/runtime/storage/TableStorage.h"
 #include "lingodb/scheduler/Tasks.h"
@@ -44,6 +45,12 @@ utility::Tracer::Event loadIndicesEvent("Compilation", "Lower DB");
 namespace lingodb::execution {
 using namespace lingodb::compiler::dialect;
 class DefaultQueryOptimizer : public QueryOptimizer {
+   relalg::PlannerOptions plannerOptions;
+
+   public:
+   explicit DefaultQueryOptimizer(const relalg::PlannerOptions& plannerOptions) : plannerOptions(plannerOptions) {}
+
+   private:
    void optimize(mlir::ModuleOp& moduleOp) override {
       auto start = std::chrono::high_resolution_clock::now();
       utility::Tracer::Trace trace(queryOptimizationEvent);
@@ -52,7 +59,7 @@ class DefaultQueryOptimizer : public QueryOptimizer {
       addLingoDBInstrumentation(pm, getSerializationState());
       //pm.addPass(mlir::createInlinerPass());
       //pm.addPass(mlir::createSymbolDCEPass());
-      relalg::createQueryOptPipeline(pm, catalog);
+      relalg::createQueryOptPipeline(pm, catalog, plannerOptions);
       if (mlir::failed(pm.run(moduleOp))) {
          error.emit() << " Query Optimization failed";
       }
@@ -172,6 +179,29 @@ class SubOpLoweringStep : public LoweringStep {
       }
       auto endLowerSubOp = std::chrono::high_resolution_clock::now();
       timing["lowerSubOp"] = std::chrono::duration_cast<std::chrono::microseconds>(endLowerSubOp - startLowerSubOp).count() / 1000.0;
+#if GPU_ENABLED == 1
+      // The scanned tables go to the device here, during compilation, as on amd-gpu-tpcds, for every
+      // GPU backend: uploaded right before the execution, the first scan kernel of a query runs ~10us
+      // slower (measured on NVIDIA). Columns that earlier queries left on the device may be evicted to
+      // make room; this query's are pinned.
+      if (auto* executionContext = runtime::getCurrentExecutionContext(); withGPU && executionContext) {
+         auto uploadStart = std::chrono::high_resolution_clock::now();
+         auto& gpuManager = executionContext->getGPUMemManager();
+         gpuManager.beginQuery();
+         try {
+            if (auto scans = moduleOp->getAttrOfType<mlir::ArrayAttr>(subop::gpuTableScansAttrName)) {
+               for (auto scan : scans.getAsRange<mlir::ArrayAttr>()) {
+                  runtime::DataSource::preloadForGPUScan(*executionContext, mlir::cast<mlir::StringAttr>(scan[0]).getValue().str(), mlir::cast<mlir::StringAttr>(scan[1]).getValue().str());
+               }
+            }
+            gpuManager.releaseStaleArrays();
+         } catch (const std::exception& e) {
+            error.emit() << "Could not load the scanned tables to the GPU: " << e.what();
+            return;
+         }
+         timing["gpuTableUpload"] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::high_resolution_clock::now() - uploadStart).count() / 1000.0;
+      }
+#endif
    }
 };
 class DefaultImperativeLowering : public LoweringStep {
@@ -434,7 +464,14 @@ std::unique_ptr<QueryExecutionConfig> createQueryExecutionConfig(execution::Exec
    }
    // In GPU mode the steps that stay on the host run sequentially.
    config->parallel = !(GPU_ENABLED && runMode == ExecutionMode::GPU);
-   config->queryOptimizer = std::make_unique<DefaultQueryOptimizer>();
+   // What the planner produces for the GPU backend (relalg::PlannerOptions). The other modes of a GPU
+   // build plan as a CPU-only build does.
+   relalg::PlannerOptions plannerOptions;
+   if (GPU_ENABLED && runMode == ExecutionMode::GPU) {
+      plannerOptions.buildSideGroupJoinAggregates = true;
+      plannerOptions.baseTableRestrictions = false; // the GPU table scan applies none
+   }
+   config->queryOptimizer = std::make_unique<DefaultQueryOptimizer>(plannerOptions);
    config->loweringSteps.emplace_back(std::make_unique<RelAlgLoweringStep>());
    // A GPU build places steps on the GPU only in GPU mode; the other modes lower for the CPU.
    config->loweringSteps.emplace_back(std::make_unique<SubOpLoweringStep>(GPU_ENABLED && runMode == ExecutionMode::GPU));

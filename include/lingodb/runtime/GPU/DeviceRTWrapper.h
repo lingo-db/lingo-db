@@ -19,6 +19,7 @@ struct DeviceMemoryFuncs {
    // The counter of a work-stealing kernel launch (the kernel's StealBatch calls take it): a
    // zeroed device word for this launch, or null if the runtime keeps its own counter (cudaRT: a
    // device global reset by its launch paths, so no allocation here).
+   static uint8_t* getWorkStealingCounter();
 };
 } // namespace lingodb::runtime
 

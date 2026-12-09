@@ -10,6 +10,7 @@ namespace runtime = lingodb::runtime;
 
 // cudaRT result tables are GpuResultTables (kGpuRowIndexedResultTable); these are metalRT's.
 // StealBatch uses cudaRT's own counter (globalBatchId, RTDeviceFuncsIface.cu).
+uint8_t* runtime::DeviceMemoryFuncs::getWorkStealingCounter() { return nullptr; }
 
 // The CUDA/HIP device memory manager: the pooled manager over a CUDA memory pool.
 std::unique_ptr<runtime::DeviceMemoryManager> runtime::createDeviceMemoryManager() {

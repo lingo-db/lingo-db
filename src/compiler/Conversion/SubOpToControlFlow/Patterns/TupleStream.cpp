@@ -464,4 +464,19 @@ void populateTupleStreamPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<NestedExecutionGroupLowering>();
    patterns.add<SetTrackedCountLowering>();
 }
+void populateTupleStreamPatternsGPU(PatternRegistrar& patterns) {
+   patterns.add<MapLowering>();
+   patterns.add<FilterLowering>();
+   patterns.add<RenameLowering>();
+   patterns.add<DefaultGatherOpLowering>();
+   patterns.add<ScatterOpLowering>();
+   patterns.add<NestedMapLowering>();
+   patterns.add<UnrealizedConversionCastLowering>();
+   patterns.add<InFlightLowering>();
+   patterns.add<CombineTupleWithValuesLowering>();
+   patterns.add<GenerateLowering>();
+   patterns.add<LoopLowering>();
+   patterns.add<NestedExecutionGroupLowering>();
+}
+
 } // namespace lingodb::compiler::subop_to_cf

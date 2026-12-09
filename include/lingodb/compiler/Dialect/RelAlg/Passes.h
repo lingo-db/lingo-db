@@ -20,7 +20,7 @@ std::unique_ptr<mlir::Pass> createInferNotNullConditionsPass();
 std::unique_ptr<mlir::Pass> createColumnFoldingPass();
 std::unique_ptr<mlir::Pass> createImplicitToExplicitJoinsPass();
 std::unique_ptr<mlir::Pass> createUnnestingPass();
-std::unique_ptr<mlir::Pass> createPushdownPass();
+std::unique_ptr<mlir::Pass> createPushdownPass(bool baseTableRestrictions = true);
 std::unique_ptr<mlir::Pass> createOptimizeJoinOrderPass();
 std::unique_ptr<mlir::Pass> createCombinePredicatesPass();
 std::unique_ptr<mlir::Pass> createOptimizeImplementationsPass(const PlannerOptions& options = {});

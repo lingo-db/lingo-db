@@ -1,6 +1,7 @@
 #include "lingodb/runtime/storage/LingoDBTable.h"
 #include "lingodb/catalog/Defs.h"
 #include "lingodb/runtime/ArrowView.h"
+#include "lingodb/runtime/ExecutionContext.h"
 #include "lingodb/runtime/storage/Restrictions.h"
 #include "lingodb/scheduler/Tasks.h"
 #include "lingodb/utility/Serialization.h"
@@ -236,6 +237,9 @@ LingoDBTable::LingoDBTable(std::string fileName, std::shared_ptr<arrow::Schema> 
    for (auto c : schema->fields()) {
       columnStatistics[c->name()] = catalog::ColumnStatistics(utility::HyperLogLog());
    }
+}
+size_t LingoDBTable::getNumColumns() const {
+   return schema ? schema->num_fields() : 0;
 }
 void LingoDBTable::append(const std::shared_ptr<arrow::Table>& table) {
    std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
@@ -558,6 +562,165 @@ std::pair<const LingoDBTable::TableChunk*, size_t> LingoDBTable::getByRowId(size
 
 size_t LingoDBTable::getColIndex(std::string colName) {
    return schema->GetFieldIndex(colName);
+}
+
+void LingoDBTable::freeGPUCache() {
+   if (!gpuCache) return;
+   auto& gpuManager = getCurrentExecutionContext()->getGPUMemManager();
+   if (gpuCache->buffersGPUPtr) {
+      gpuManager.freeArray(reinterpret_cast<uint8_t*>(gpuCache->buffersGPUPtr));
+   }
+   if (gpuCache->arrayViewsGPU) {
+      gpuManager.freeArray(reinterpret_cast<uint8_t*>(gpuCache->arrayViewsGPU));
+   }
+   if (gpuCache->arrayViewsGpuPtr) {
+      gpuManager.freeArray(reinterpret_cast<uint8_t*>(const_cast<ArrayView**>(gpuCache->arrayViewsGpuPtr)));
+   }
+   if (gpuCache->batchViewsGpuPtr) {
+      gpuManager.freeArray(reinterpret_cast<uint8_t*>(gpuCache->batchViewsGpuPtr));
+   }
+   for (auto& [colIds, projection] : gpuCache->projections) {
+      if (projection.arrayViewsGpuPtr) {
+         gpuManager.freeArray(reinterpret_cast<uint8_t*>(const_cast<ArrayView**>(projection.arrayViewsGpuPtr)));
+      }
+      if (projection.batchViewsGpuPtr) {
+         gpuManager.freeArray(reinterpret_cast<uint8_t*>(projection.batchViewsGpuPtr));
+      }
+   }
+   gpuCache.reset();
+}
+
+void LingoDBTable::ensureColumnsOnGPU(ExecutionContext& ctx, const std::vector<size_t>& colIds) {
+   ensureLoaded();
+   auto& gpuManager = ctx.getGPUMemManager();
+   static std::mutex createCacheMutex;
+   // A manager that reclaims every array with the query (Metal) also reclaimed the metadata arrays
+   // below: the cache is then built anew, with nothing to free.
+   const auto staleCache = [&] { return !gpuManager.keepsArraysAcrossQueries() && gpuCache->createdInQuery != gpuManager.currentQuery(); };
+   if (std::lock_guard<std::mutex> createLock(createCacheMutex); !gpuCache || staleCache()) {
+      // Scan metadata for the whole table: an ArrayView per (chunk, column), pointing into one
+      // device array of buffer pointers. No column data yet.
+      auto cache = std::make_unique<GPUCachePublic>();
+      const size_t nColumns = schema->num_fields();
+      cache->nColumns = nColumns;
+      cache->nBatchViews = tableData.size();
+      cache->createdInQuery = gpuManager.currentQuery();
+      cache->columnFetchedInQuery.assign(nColumns, 0);
+      cache->columnBufferStart.reserve(nColumns * tableData.size());
+      size_t numBuffers = 0;
+      for (const auto& chunk : tableData) {
+         for (size_t col = 0; col < nColumns; col++) {
+            cache->columnBufferStart.push_back(numBuffers);
+            numBuffers += chunk.data()->column_data(col)->buffers.size();
+         }
+      }
+      cache->buffers.assign(numBuffers, nullptr);
+      cache->nBuffers = numBuffers;
+      cache->buffersGPUPtr = reinterpret_cast<uint8_t**>(gpuManager.getPtrForArray(numBuffers * sizeof(uint8_t*)));
+      std::vector<ArrayView> arrayViews;
+      arrayViews.reserve(nColumns * tableData.size());
+      for (const auto& chunk : tableData) {
+         for (size_t col = 0; col < nColumns; col++) {
+            const auto& arrayData = chunk.data()->column_data(col);
+            arrayViews.push_back(ArrayView{
+               .length = static_cast<int32_t>(arrayData->length),
+               .nullCount = static_cast<int32_t>(arrayData->null_count),
+               .offset = static_cast<int32_t>(arrayData->offset),
+               .nBuffers = static_cast<int32_t>(arrayData->buffers.size()),
+               .nChildren = static_cast<int32_t>(arrayData->child_data.size()),
+               .buffers = static_cast<const void**>(static_cast<void*>(&cache->buffersGPUPtr[cache->columnBufferStart[arrayViews.size()]])),
+               .children = nullptr});
+         }
+      }
+      cache->arrayViewsGPU = reinterpret_cast<ArrayView*>(gpuManager.getPtrForArray(arrayViews.size() * sizeof(ArrayView)));
+      gpuManager.moveToDevice(reinterpret_cast<uint8_t*>(arrayViews.data()), reinterpret_cast<uint8_t*>(cache->arrayViewsGPU), arrayViews.size() * sizeof(ArrayView), true);
+      gpuCache = std::move(cache);
+   }
+
+   std::lock_guard<std::mutex> lock(gpuCache->mutex);
+   const uint64_t query = gpuManager.currentQuery();
+   std::vector<size_t> toFetch;
+   for (size_t col : colIds) {
+      if (gpuCache->columnFetchedInQuery[col] != query) {
+         gpuCache->columnFetchedInQuery[col] = query;
+         toFetch.push_back(col);
+      }
+   }
+   if (toFetch.empty()) return;
+   // Fetching pins the buffers for this query; one that was evicted since is uploaded again.
+   // Chunk by chunk, as on amd-gpu-tpcds: the columns of a chunk end up next to each other.
+   bool buffersChanged = false;
+   auto* dummyValidData = gpuManager.fetchArray(ArrayView::validData.data(), ArrayView::validData.size(), false);
+   for (size_t chunkId = 0; chunkId < tableData.size(); chunkId++) {
+      for (size_t col : toFetch) {
+         const auto& arrowBuffers = tableData[chunkId].data()->column_data(col)->buffers;
+         uint8_t** deviceBuffers = &gpuCache->buffers[gpuCache->columnBufferStart[chunkId * gpuCache->nColumns + col]];
+         for (size_t i = 0; i < arrowBuffers.size(); i++) {
+            uint8_t* devicePtr = nullptr;
+            if (arrowBuffers[i] && arrowBuffers[i]->size() > 0) {
+               devicePtr = gpuManager.fetchArray(reinterpret_cast<uint8_t*>(arrowBuffers[i]->address()), arrowBuffers[i]->size(), false);
+            } else if (i == 0 || arrowBuffers[i]) {
+               // No validity buffer: all valid. An empty buffer (e.g. the data of an all-empty string
+               // column) is never read, but kernels may still form pointers into it.
+               devicePtr = dummyValidData;
+            }
+            buffersChanged |= deviceBuffers[i] != devicePtr;
+            deviceBuffers[i] = devicePtr;
+         }
+      }
+   }
+   if (buffersChanged) {
+      // The device array is small (8 bytes per buffer of the table), so it is rewritten as a whole.
+      // Entries of columns that a running kernel reads do not change value.
+      gpuManager.moveToDevice(reinterpret_cast<uint8_t*>(gpuCache->buffers.data()), reinterpret_cast<uint8_t*>(gpuCache->buffersGPUPtr), gpuCache->buffers.size() * sizeof(uint8_t*), false);
+      gpuManager.syncStream();
+   }
+}
+
+const LingoDBTable::GPUCachePublic::Projection& LingoDBTable::getGPUProjection(ExecutionContext& ctx, const std::vector<size_t>& colIds) {
+   assert(gpuCache && "ensureColumnsOnGPU must run first");
+   auto& gpuManager = ctx.getGPUMemManager();
+   std::lock_guard<std::mutex> lock(gpuCache->mutex);
+   // The projected ArrayView*/BatchView arrays depend only on (table, colIds), so build and upload
+   // them once and memoize; scans of the same columns then only pay the map lookup instead of two
+   // host rebuilds, two H2D copies and a blocking syncStream.
+   auto [it, inserted] = gpuCache->projections.try_emplace(colIds);
+   if (inserted) {
+      const size_t numBatches = gpuCache->nBatchViews;
+      size_t numArrays = numBatches * colIds.size();
+      const ArrayView** arrayViewsGpuPtr = reinterpret_cast<const ArrayView**>(gpuManager.getPtrForArray(numArrays * sizeof(ArrayView*)));
+      std::vector<ArrayView*> arrayViewsPtr(numArrays);
+      for (size_t i = 0; i < numBatches; i++) {
+         for (size_t j = 0; j < colIds.size(); j++) {
+            arrayViewsPtr[i * colIds.size() + j] = &gpuCache->arrayViewsGPU[i * gpuCache->nColumns + colIds[j]];
+         }
+      }
+      gpuManager.moveToDevice(
+         reinterpret_cast<uint8_t*>(arrayViewsPtr.data()),
+         reinterpret_cast<uint8_t*>(arrayViewsGpuPtr),
+         numArrays * sizeof(ArrayView*),
+         false);
+      std::vector<BatchView> batchViews(tableData.size());
+      for (size_t i = 0; i < tableData.size(); i++) {
+         auto& batchView = batchViews[i];
+         batchView.length = tableData[i].data()->num_rows();
+         batchView.offset = 0;
+         batchView.arrays = &arrayViewsGpuPtr[i * colIds.size()];
+         batchView.selectionVector = nullptr; // currently not used, but could be set to defaultSelectionVector if needed
+      }
+      BatchView* newBatchViewsGpuPtr = reinterpret_cast<BatchView*>(gpuManager.getPtrForArray(batchViews.size() * sizeof(BatchView)));
+      gpuManager.moveToDevice(
+         reinterpret_cast<uint8_t*>(batchViews.data()),
+         reinterpret_cast<uint8_t*>(newBatchViewsGpuPtr),
+         batchViews.size() * sizeof(BatchView),
+         false);
+      // The copies above are stream-ordered; drain once so the device arrays are
+      // visible before any kernel dereferences them. Only on the miss path.
+      gpuManager.syncStream();
+      it->second.arrayViewsGpuPtr = arrayViewsGpuPtr;
+      it->second.batchViewsGpuPtr = newBatchViewsGpuPtr;
+   }
+   return it->second;
 }
 
 } // namespace lingodb::runtime

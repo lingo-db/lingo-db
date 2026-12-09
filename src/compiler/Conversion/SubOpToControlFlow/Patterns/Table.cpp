@@ -1,4 +1,5 @@
-// Base tables: scanning, gathering columns, external tables.
+// Base tables: scanning (CPU and the GPU scan kernel), gathering columns, external tables.
+#include "../DeviceFunctions.h"
 #include "../Patterns.h"
 
 using namespace mlir;
@@ -22,13 +23,23 @@ class TableRefGatherOpLowering : public SubOpTupleStreamConsumerConversionPatter
       llvm::SmallVector<mlir::Value> unpacked;
       rewriter.createOrFold<util::UnPackOp>(unpacked, gatherOp->getLoc(), tableRefVal);
       auto currRow = unpacked[0];
+      // The GPU scan passes the column array pointer instead of the arrays (fewer registers).
+      bool arraysByPointer = mlir::isa<util::RefType>(unpacked[1].getType());
       llvm::SmallVector<mlir::Value> unPackedColumns;
-      rewriter.createOrFold<util::UnPackOp>(unPackedColumns, gatherOp->getLoc(), unpacked[1]);
+      if (!arraysByPointer) {
+         rewriter.createOrFold<util::UnPackOp>(unPackedColumns, gatherOp->getLoc(), unpacked[1]);
+      }
       for (size_t i = 0; i < columns.getMembers().size(); i++) {
          auto c = columns.getMembers()[i];
          if (gatherOp.getMapping().hasMember(c)) {
             auto columnDefAttr = gatherOp.getMapping().getColumnDef(c);
-            auto colArray = unPackedColumns[i];
+            mlir::Value colArray;
+            if (arraysByPointer) {
+               auto ci = rewriter.create<mlir::arith::ConstantIndexOp>(gatherOp->getLoc(), i);
+               colArray = rewriter.create<util::LoadOp>(gatherOp->getLoc(), unpacked[1], ci);
+            } else {
+               colArray = unPackedColumns[i];
+            }
             auto type = columnDefAttr.getColumn().type;
             //todo: use MLIR interfaces to get the "right" operation for loading a certain type from an arrow array?
             mlir::Value loaded = rewriter.create<db::LoadArrowOp>(gatherOp->getLoc(), type, colArray, currRow);
@@ -131,8 +142,152 @@ class GetExternalTableLowering : public SubOpConversionPattern<subop::GetExterna
    LogicalResult matchAndRewrite(subop::GetExternalOp op, OpAdaptor adaptor, SubOpRewriter& rewriter) const override {
       if (!mlir::isa<subop::TableType>(op.getType())) return failure();
       mlir::Value description = rewriter.create<util::CreateConstVarLen>(op->getLoc(), util::VarLen32Type::get(rewriter.getContext()), op.getDescrAttr());
-      rewriter.replaceOp(op, rt::DataSource::get(rewriter, op->getLoc())({description})[0]);
+      mlir::Value dataSource = rt::DataSource::get(rewriter, op->getLoc())({description})[0];
+      rewriter.getQueryState().tableDescriptions[dataSource] = op.getDescr().str();
+      rewriter.replaceOp(op, dataSource);
       return mlir::success();
+   }
+};
+
+namespace {
+[[maybe_unused]] std::pair<mlir::Value, mlir::Value> getGPUBatchStartStep(SubOpRewriter& rewriter, mlir::Location loc, bool batchToGPU = false) {
+   mlir::Value batchLoopStart, batchLoopStep;
+   if (batchToGPU) { // each batch is processed by all threads
+      batchLoopStart = rewriter.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
+      batchLoopStep = rewriter.create<mlir::arith::ConstantIntOp>(loc, 1, 32);
+   } else { // batches are processed by blocks, so if we SOMEHOW (shouldn't normally happen) got a kernel config with gridDimX < numBatches, do a safe option of a block visiting >1 batches.
+      batchLoopStart = rewriter.create<mlir::gpu::BlockIdOp>(loc, mlir::gpu::Dimension::x);
+      batchLoopStart = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), batchLoopStart);
+      batchLoopStep = rewriter.create<mlir::gpu::GridDimOp>(loc, mlir::gpu::Dimension::x);
+      batchLoopStep = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), batchLoopStep);
+   }
+   return {batchLoopStart, batchLoopStep};
+}
+} // namespace
+
+class ScanRefsTableLoweringGPU : public SubOpConversionPattern<subop::ScanRefsOp> {
+   public:
+   using SubOpConversionPattern<subop::ScanRefsOp>::SubOpConversionPattern;
+
+   LogicalResult matchAndRewrite(subop::ScanRefsOp scanOp, OpAdaptor adaptor, SubOpRewriter& rewriter) const override {
+      auto& memberManager = getContext()->getLoadedDialect<subop::SubOperatorDialect>()->getMemberManager();
+      if (!mlir::isa<subop::TableType>(scanOp.getState().getType())) return failure();
+      auto loc = scanOp->getLoc();
+      auto* ctxt = scanOp->getContext();
+      subop::TableEntryRefType refType = mlir::cast<subop::TableEntryRefType>(scanOp.getRef().getColumn().type);
+      std::string memberMapping = "[";
+      std::vector<mlir::Type> accessedColumnTypes;
+      auto members = refType.getMembers();
+      for (auto m : members.getMembers()) {
+         auto type = memberManager.getType(m);
+         auto name = memberManager.getName(m);
+         accessedColumnTypes.push_back(type);
+         if (memberMapping.length() > 1) {
+            memberMapping += ",";
+         }
+         memberMapping += "\"" + name + "\"";
+      }
+      memberMapping += "]";
+      mlir::Block* gpuKernelBody = rewriter.getGPUKernelBody();
+      if (auto descr = rewriter.getQueryState().tableDescriptions.find(adaptor.getState()); descr != rewriter.getQueryState().tableDescriptions.end()) {
+         rewriter.getQueryState().gpuTableScans.emplace_back(descr->second, memberMapping);
+      }
+
+      mlir::func::FuncOp getRoundedBatchLengthFunc;
+
+      {
+         getRoundedBatchLengthFunc = deviceFns(rewriter).getRoundedBatchLength();
+      }
+
+      mlir::Value memberMappingValue = rewriter.create<util::CreateConstVarLen>(loc, util::VarLen32Type::get(ctxt), memberMapping);
+      mlir::Value dataSourceIterator = rt::DataSourceIteration::init(rewriter, loc)({adaptor.getState(), memberMappingValue})[0];
+      ColumnMapping mapping;
+      auto i16T = mlir::IntegerType::get(ctxt, 16);
+      mlir::Type recordBatchType = mlir::TupleType::get(ctxt, {rewriter.getI32Type(), rewriter.getI32Type(), util::RefType::get(i16T), util::RefType::get(arrow::ArrayType::get(ctxt))});
+
+      // create device function in gpu module for iteration:
+
+      // [Kernel]
+      // The scan is lowered directly into the step's kernel body, so that the kernel-local states the
+      // step context resolves to (loadGPUStepContext) are in scope for the whole tuple stream.
+      // The kernel's own arguments are (batches, numBatches, context).
+      mlir::Value scanFuncBodyArgBatchLLVMPtr = gpuKernelBody->addArgument(rewriter.getLLVMPtrType(), loc);
+      mlir::Value numBatches = gpuKernelBody->addArgument(rewriter.getI32Type(), loc);
+      rewriter.inGPUKernelBody([&](SubOpRewriter& rewriter) {
+         //TODO: allocate buffer with/in shared memory
+         mlir::Value scanFuncBodyArgContextPtr = rewriter.loadGPUStepContext(loc, typeConverter);
+
+         // Pull the per-launch batch counter out of the GPU context tuple's extras slot (stored by
+         // the host below via storeStepRequirementsGPU). Live for the lifetime of the
+         // kernel, dominates the scf.while where StealBatch is called.
+         size_t batchCounterExtraIdx = rewriter.getNumStepParams();
+         auto extTupleType = rewriter.getStepParamsTupleTypeWithExtras({rewriter.getI8PtrType()});
+         auto extCtxRef = rewriter.create<util::GenericMemrefCastOp>(loc, util::RefType::get(rewriter.getContext(), extTupleType), scanFuncBodyArgContextPtr);
+         mlir::Value batchCounter = rewriter.create<util::LoadElementOp>(loc, rewriter.getI8PtrType(), extCtxRef, batchCounterExtraIdx);
+
+         mlir::Value batchI8Ptr = rewriter.create<mlir::UnrealizedConversionCastOp>(loc, rewriter.getI8PtrType(), scanFuncBodyArgBatchLLVMPtr).getResult(0);
+
+         auto [startIdx, step] = getGPUScanStartStep(rewriter, loc);
+         // Each block steals batches until none is left; its threads stride over the batch's rows.
+         buildStealBatchLoop(rewriter, loc, batchCounter, numBatches, [&](SubOpRewriter& rewriter, mlir::Value afterVal) {
+            mlir::Value batchPtr = rewriter.create<util::GenericMemrefCastOp>(loc, util::RefType::get(recordBatchType), batchI8Ptr);
+            mlir::Value batchLoopIdx = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), afterVal);
+            mlir::Value recordBatchPointer = rewriter.create<util::ArrayElementPtrOp>(loc, batchPtr.getType(), batchPtr, batchLoopIdx);
+            mlir::Value ptrToColumns = rewriter.create<util::LoadElementOp>(loc, util::RefType::get(arrow::ArrayType::get(ctxt)), recordBatchPointer, 3);
+            auto length = rewriter.create<util::LoadElementOp>(loc, rewriter.getI32Type(), recordBatchPointer, 0);
+            mlir::Value roundedLength = rewriter.create<mlir::func::CallOp>(loc, getRoundedBatchLengthFunc, mlir::ValueRange{length}).getResult(0);
+            auto globalOffset = rewriter.create<util::LoadElementOp>(loc, rewriter.getI32Type(), recordBatchPointer, 1);
+            auto forOp2 = rewriter.create<mlir::scf::ForOp>(loc, startIdx, roundedLength, step, mlir::ValueRange{});
+            rewriter.atStartOf(forOp2.getBody(), [&](SubOpRewriter& rewriter) {
+               mlir::Value normalIteration = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, forOp2.getInductionVar(), length);
+               rewriter.create<mlir::scf::IfOp>(loc, normalIteration, [&](mlir::OpBuilder& builder1, mlir::Location loc) {
+                  mlir::Value withOffset = rewriter.create<mlir::arith::AddIOp>(loc, forOp2.getInductionVar(), globalOffset);
+                  withOffset = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), withOffset);
+                  auto currentRecord = rewriter.create<util::PackOp>(loc, mlir::ValueRange{withOffset, ptrToColumns});
+                  //todo: "store block somewhere globally"
+                  mapping.define(scanOp.getRef(), currentRecord);
+                  rewriter.replaceTupleStream(scanOp, mapping);
+                  rewriter.create<mlir::scf::YieldOp>(loc);
+               });
+            });
+         });
+      });
+
+      // [Wrapper] launch as kernel(batches, numBatches, context), with the runtime's geometry
+      // (DeviceMemoryManager::getScanLaunchGeometry): an auto-sized grid, clamped to the device caps
+      // the kernel-local slot arrays are sized for, and a block that is auto-sized or a limit.
+      auto wrapper = rewriter.getGPUStepWrapper();
+      rewriter.finalizeAndLaunchGPUKernel(loc, 0, [&](SubOpRewriter::GPUStepLaunch& launch) {
+         mlir::Value recordBatchesPtr = rewriter.create<mlir::UnrealizedConversionCastOp>(loc, rewriter.getLLVMPtrType(), wrapper.getArgument(0)).getResult(0);
+         return std::vector<mlir::Value>{recordBatchesPtr, wrapper.getArgument(1), launch.contextPtr};
+      });
+      // [Main]
+      //    Get context tuple loaded on GPU and call data source iteration.
+      // The launch's work-stealing counter (null if the runtime keeps its own, as cudaRT does) goes
+      // into the GPU context tuple's extras slot; the kernel reads it back (see above) and passes it
+      // to StealBatch.
+      mlir::Value batchCounterHost = rt::DeviceMemoryFuncs::getWorkStealingCounter(rewriter, loc)({})[0];
+      auto gpuContextPtr = rewriter.storeStepRequirementsGPU({batchCounterHost});
+      mlir::Value functionPointer = rewriter.create<mlir::func::ConstantOp>(loc, wrapper.getFunctionType(), SymbolRefAttr::get(rewriter.getStringAttr(wrapper.getSymName())));
+      // What the runtime's launch geometry may depend on (DeviceMemoryManager::getScanLaunchGeometry):
+      // whether the kernel probes a lookup-side hash table per row (the scan's execution step takes
+      // one as operand), and the bytes of tuples one warp buffers (each buffering keeps 2*32 tuples
+      // per warp in the per-block warp-buffer slice, see getWarpBufferSize).
+      bool probes = false;
+      if (auto step = scanOp->getParentOfType<subop::ExecutionStepOp>()) {
+         for (mlir::Value operand : step->getOperands()) {
+            if (mlir::isa<subop::HashIndexedViewType>(operand.getType())) {
+               probes = true;
+               break;
+            }
+         }
+      }
+      mlir::Value probesConst = rewriter.create<arith::ConstantIntOp>(loc, probes, 1);
+      mlir::Value warpBufferBytes = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+      warpBufferBytes = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), warpBufferBytes);
+      // Runtime will use context tuple for the wrapper callback, additionally supplying wrapper with batch, kernel launch params and stream.
+      rt::DataSourceIteration::iterateGPU(rewriter, loc)({dataSourceIterator, functionPointer, gpuContextPtr, probesConst, warpBufferBytes});
+      return success();
    }
 };
 
@@ -141,4 +296,10 @@ void populateTablePatternsCPU(PatternRegistrar& patterns) {
    patterns.add<ScanRefsTableLowering>();
    patterns.add<TableRefGatherOpLowering>();
 }
+void populateTablePatternsGPU(PatternRegistrar& patterns) {
+   patterns.add<GetExternalTableLowering>();
+   patterns.add<ScanRefsTableLoweringGPU>();
+   patterns.add<TableRefGatherOpLowering>();
+}
+
 } // namespace lingodb::compiler::subop_to_cf

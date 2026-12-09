@@ -19,4 +19,5 @@ extern "C" void mgpu_untrack_query_alloc(void*) {} // NOLINT(readability-identif
 
 #if GPU_ENABLED != 1
 
+uint8_t* runtime::DeviceMemoryFuncs::getWorkStealingCounter() { return nullptr; }
 #endif
