@@ -930,6 +930,17 @@ std::unique_ptr<SchedulerHandle> startScheduler(size_t numWorkers) {
       if (numWorkers == 0) {
          // LINGODB_PARALLELISM is one of ["OFF", positive integer]
          numWorkers = std::thread::hardware_concurrency();
+         // GPU execution drives the device from a single orchestrating host thread; the kernels
+         // do the parallel work. A large CPU worker pool then only adds host-thread + guard-page
+         // VMA pressure that makes every HIP driver call far slower -- notably hipModuleLoadData,
+         // which goes from ~1ms to ~16ms per code object on a 256-core node (each GPU step loads
+         // its own module, so a query pays this per kernel). Default GPU mode to a single worker.
+         // An explicit LINGODB_PARALLELISM below still overrides this for CPU-heavy GPU queries.
+#if GPU_ENABLED == 1
+         if (const char* em = std::getenv("LINGODB_EXECUTION_MODE"); em && std::string(em) == "GPU") {
+            numWorkers = 1;
+         }
+#endif
          if (const char* mode = std::getenv("LINGODB_PARALLELISM")) {
             if (std::string(mode) == "OFF") {
                numWorkers = 1;

@@ -168,6 +168,31 @@ def Member : SubOperator_Attr<"Member"> {
     let storageClass = "MemberAttrStorage";
     let hasCustomAssemblyFormat = 1;
 }
+def DeviceType: I32EnumAttr<"DeviceType", "An attribute to mark execution step device",
+    [
+        I32EnumAttrCase<"CPU", 0>,
+        I32EnumAttrCase<"GPU", 1>
+    ]> {
+    let cppNamespace = "::lingodb::compiler::dialect::subop";
+}
+
+def DataMovementDirection: I32EnumAttr<"DataMovementDirection", "An attribute to indicate data transfer direction",
+    [
+        I32EnumAttrCase<"toDevice", 0>,
+        I32EnumAttrCase<"fromDevice", 1>
+    ]> {
+    let cppNamespace = "::lingodb::compiler::dialect::subop";
+}
+
+
+def KernelLocalityLvl: I32EnumAttr<"KernelLocalityLvl", "Indicate residency within GPU hierarchy",
+    [
+        I32EnumAttrCase<"thread", 0>,
+        I32EnumAttrCase<"warp", 1>,
+        I32EnumAttrCase<"thread_block", 2>
+    ]> {
+    let cppNamespace = "::lingodb::compiler::dialect::subop";
+}
 
 //===----------------------------------------------------------------------===//
 // Types
@@ -176,6 +201,12 @@ def Member : SubOperator_Attr<"Member"> {
 class SubOperator_Type<string name, string typeMnemonic, list<Trait> traits = []> : TypeDef<SubOperator_Dialect, name,traits> {
     let mnemonic = typeMnemonic;
 }
+def KernelLocal : SubOperator_Type<"KernelLocal", "kernel_local"> {
+    let summary = "Wraps any \"global\" State to mark as local within a kernel";
+    let parameters = (ins "State":$wrapped, "KernelLocalityLvl":$locality);
+    let assemblyFormat = "`<` $wrapped `,` $locality `>`";
+}
+
 def ThreadLocal : SubOperator_Type<"ThreadLocal", "thread_local"> {
     let summary = "wrapper around any State that makes it thread local";
     let parameters = (ins "State":$wrapped);
@@ -250,6 +281,14 @@ def HashMultimap : SubOperator_Type<"HashMultiMap", "hashmultimap",[State,Lookup
     }];
 }
 def MultiMap : SubOperator_Type<"MultiMap", "multimap",[State,LookupAbleState]> {
+    let summary = "multi map: key -> [values]";
+    let parameters = (ins "StateMembersAttr":$keyMembers,"StateMembersAttr":$valueMembers );
+    let assemblyFormat = "`<` custom<StateMembers>($keyMembers) `,` custom<StateMembers>($valueMembers) `>`";
+    let extraClassDeclaration = [{
+        StateMembersAttr getMembers();
+    }];
+}
+def OpenAddressingMultiMap : SubOperator_Type<"OAMultiMap", "oa_multimap",[State,LookupAbleState]> {
     let summary = "multi map: key -> [values]";
     let parameters = (ins "StateMembersAttr":$keyMembers,"StateMembersAttr":$valueMembers );
     let assemblyFormat = "`<` custom<StateMembers>($keyMembers) `,` custom<StateMembers>($valueMembers) `>`";
@@ -490,6 +529,43 @@ def SetResultOp : SubOperator_Op<"set_result"> {
     let arguments = (ins I32Attr:$result_id, AnyType : $state);
     let assemblyFormat = [{ $result_id $state `:` type($state)  attr-dict }];
 }
+def CreateKernelLocalOp : SubOperator_Op<"create_kernel_local", [Pure]> {
+    let summary = "create new kernel local";
+    let arguments = (ins KernelLocalityLvl : $locality);
+    let results = (outs KernelLocal : $res);
+    let regions = (region AnyRegion:$initFn);
+    let assemblyFormat = [{ type($res) $locality (`initial` `:` $initFn^)? attr-dict }];
+}
+def MergeIntoOp : SubOperator_Op<"merge_kernel_local_into", [SubOperator,DeclareOpInterfaceMethods<StateUsingSubOperator>]> {
+  let summary = "merges kernel local results into global ";
+  // $locality records the locality level of $kernelLocal so this op can be lowered
+  // in a *separate* merge step where $kernelLocal is only a step block argument
+  // (and the defining CreateKernelLocalOp is not directly reachable).
+  let arguments = (ins AnyType : $globalState, KernelLocal: $kernelLocal, DefaultValuedAttr<KernelLocalityLvl, "KernelLocalityLvl::thread_block"> : $locality);
+  let extraClassDeclaration = [{
+    llvm::SmallVector<Member> getWrittenMembers();
+    llvm::SmallVector<Member> getReadMembers();
+  }];
+  let regions = (region AnyRegion:$combineFn,AnyRegion:$eqFn);
+  let assemblyFormat = [{ type($res)  attr-dict }];
+  let assemblyFormat = [{ $kernelLocal `into` $globalState`:` type($kernelLocal) `->` type($globalState) (`combine` `:` $combineFn^)? (`eq` `:` $eqFn^)? attr-dict }];
+}
+
+def MergeOneToOneOp : SubOperator_Op<"merge_one_to_one", [SubOperator]> {
+  let summary = "merges one state into another (producing new state)";
+  // sourceState is either a single PreAggrHtFragment (legacy) or a KernelLocal array of
+  // block-local fragments (GPU direct merge: read all block-locals into the HT, no append step).
+  let arguments = (ins AnyType : $sourceState);
+  let results = (outs PreAggrHt : $destinationState);
+  let extraClassDeclaration = [{
+    llvm::SmallVector<Member> getWrittenMembers();
+    llvm::SmallVector<Member> getReadMembers();
+  }];
+  let regions = (region AnyRegion:$combineFn,AnyRegion:$eqFn);
+  let assemblyFormat = [{ type($res)  attr-dict }];
+  let assemblyFormat = [{ $sourceState `:` type($sourceState) `->` type($destinationState) (`combine` `:` $combineFn^)? (`eq` `:` $eqFn^)? attr-dict }];
+}
+
 def CreateThreadLocalOp : SubOperator_Op<"create_thread_local", [Pure]> {
     let summary = "create new thread local";
     let results = (outs ThreadLocal : $res);
@@ -519,6 +595,13 @@ def LockOp : SubOperator_Op<"lock", [SubOperator,DeclareOpInterfaceMethods<State
   }];
   let regions = (region SizedRegion<1>:$nested);
   let assemblyFormat = [{ $stream `lock` `(` $ref `)` $nested attr-dict }];
+}
+
+
+def StateContextSwitchOp : SubOperator_Op<"state_context_switch", [SubOperator,DeclareOpInterfaceMethods<StateUsingSubOperator>]> {
+   let arguments = (ins AnyType: $input, DataMovementDirection:$direction);
+   let results = (outs AnyType: $output);
+   let assemblyFormat = [{ $input `:` type($input) `->` type($output) attr-dict }];
 }
 
 
@@ -622,12 +705,31 @@ def FilterOp : SubOperator_Op<"filter", [Pure,SubOperator,DeclareOpInterfaceMeth
         }];
 }
 
+def FilterEmptyListOp : SubOperator_Op<"filter_empty_list", [SubOperator]> {
+    let summary = "drop tuples whose key is bloom-negative in the state -- early termination BEFORE the lookup";
+    let arguments = (ins TupleStream : $stream, AnyType : $state, ArrayAttr : $keys );
+    let results = (outs TupleStream : $res);
+    let assemblyFormat = [{  $stream $state `:` type($state) custom<CustRefArr>($keys)  attr-dict }];
+    let extraClassDeclaration = [{
+        mlir::Operation* cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, lingodb::compiler::dialect::subop::ColumnMapping& columnMapping);
+    }];
+}
 def RenamingOp : SubOperator_Op<"rename", [Pure,SubOperator]> {
     let summary = "rename columns";
 
     let arguments = (ins TupleStream:$stream,ArrayAttr:$columns);
     let results = (outs TupleStream:$result);
     let assemblyFormat = [{ $stream `renamed` `:` custom<CustDefArr>($columns) attr-dict-with-keyword }];
+	let extraClassDeclaration = [{
+		mlir::Operation* cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, lingodb::compiler::dialect::subop::ColumnMapping& columnMapping);
+	}];
+}
+def BufferingOp : SubOperator_Op<"buffering", [Pure,SubOperator]> {
+    let summary = "buffers incoming tuple until 'enough' are collected '";
+
+    let arguments = (ins TupleStream:$stream,ArrayAttr:$columns);
+    let results = (outs TupleStream:$result);
+    let assemblyFormat = [{ $stream `renamed` `:` custom<CustRefArr>($columns) attr-dict-with-keyword }];
 	let extraClassDeclaration = [{
 		mlir::Operation* cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, lingodb::compiler::dialect::subop::ColumnMapping& columnMapping);
 	}];
@@ -731,6 +833,15 @@ def CreateHashIndexedView : SubOperator_Op<"create_hash_indexed_view", [SubOpera
     let arguments = (ins Buffer:$source,Member: $hash_member, Member: $link_member);
     let results = (outs HashIndexedView:$result);
     let assemblyFormat = [{ $source `:` type($source) `hash` `(` $hash_member `)` `link` `(` $link_member `)` `->` type($result) attr-dict }];
+      let extraClassDeclaration = [{
+          llvm::SmallVector<Member> getWrittenMembers();
+          llvm::SmallVector<Member> getReadMembers();
+      }];
+}
+def CreateOAMultiMap : SubOperator_Op<"create_oa_multi_map", [SubOperator]> {
+    let arguments = (ins Buffer:$source,Member: $hash_member);
+    let results = (outs OpenAddressingMultiMap:$result);
+    let assemblyFormat = [{ $source `:` type($source) `hash` `(` $hash_member `)`  `->` type($result) attr-dict }];
       let extraClassDeclaration = [{
           llvm::SmallVector<Member> getWrittenMembers();
           llvm::SmallVector<Member> getReadMembers();
@@ -1006,10 +1117,19 @@ def ExecutionGroupReturnOp : SubOperator_Op<"execution_group_return",[Terminator
 }
 def ExecutionStepOp : SubOperator_Op<"execution_step",[SubOperator,IsolatedFromAbove,DeclareOpInterfaceMethods<StateUsingSubOperator>]> {
     let summary = "execution step";
-    let arguments = (ins Variadic<AnyType>:$inputs, BoolArrayAttr:$is_thread_local);
+    let arguments = (ins Variadic<AnyType>:$inputs, BoolArrayAttr:$is_thread_local, DefaultValuedAttr<DeviceType, "DeviceType::CPU">:$device_type);
     let results = (outs Variadic<AnyType>:$results);
     let regions = (region SizedRegion<1>:$sub_ops);
     let assemblyFormat = [{ ($inputs^ `:` type($inputs))? $is_thread_local custom<CustRegion>($sub_ops)  (`->` type($results)^ )? attr-dict-with-keyword }];
+        let extraClassDeclaration = [{
+            bool isOnCPU() {
+                return getDeviceType() == DeviceType::CPU;
+            }
+            bool isOnGPU() {
+                return getDeviceType() == DeviceType::GPU;
+            }
+        }];
+
 }
 def ExecutionStepReturnOp : SubOperator_Op<"execution_step_return",[Terminator]> {
    let summary = "execution step return";

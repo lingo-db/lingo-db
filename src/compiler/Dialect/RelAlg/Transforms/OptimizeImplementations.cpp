@@ -139,8 +139,11 @@ class HashJoinUtils {
 class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations, mlir::OperationPass<mlir::func::FuncOp>> {
    virtual llvm::StringRef getArgument() const override { return "relalg-optimize-implementations"; }
 
+   relalg::PlannerOptions options;
+
    public:
    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OptimizeImplementations)
+   explicit OptimizeImplementations(const relalg::PlannerOptions& options) : options(options) {}
    bool hashImplPossible(mlir::Block* block, relalg::ColumnSet availableLeft, relalg::ColumnSet availableRight) { //todo: does not work always
       llvm::DenseMap<mlir::Value, relalg::ColumnSet> required;
       relalg::ColumnSet leftKeys, rightKeys;
@@ -530,6 +533,11 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
                   std::string leftIndexName, rightIndexName;
                   bool leftCanUseIndex = isBaseRelationWithSelects(left, leftPath) && containsExactlyIndexColumns(binOp.getContext(), leftPath.top(), &predicateOperator.getPredicateBlock(), leftIndexName);
                   bool rightCanUseIndex = isBaseRelationWithSelects(right, rightPath) && containsExactlyIndexColumns(binOp.getContext(), rightPath.top(), &predicateOperator.getPredicateBlock(), rightIndexName);
+                  if (!options.indexJoins) {
+                     // The backend has no index-nested-loop join (PlannerOptions::indexJoins).
+                     leftCanUseIndex = false;
+                     rightCanUseIndex = false;
+                  }
                   bool isInnerJoin = mlir::isa<relalg::InnerJoinOp>(predicateOperator);
                   bool reversed = false;
                   prepareForHash(predicateOperator, cache);
@@ -795,8 +803,7 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
             }
          }
       });
-      bool enableGroupJoins = true;
-      if (enableGroupJoins) {
+      if (options.groupJoins) {
          getOperation().walk([&](relalg::AggregationOp op) {
             auto* potentialJoin = op.getRel().getDefiningOp();
             relalg::MapOp mapOp = mlir::dyn_cast_or_null<relalg::MapOp>(potentialJoin);
@@ -848,7 +855,39 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
                right = mapColsToNullable(right, builder, op.getLoc(), outerJoin.getMapping());
             }
             //            llvm::dbgs() << "introducing groupjoin\n";
-            auto groupJoinOp = builder.create<relalg::GroupJoinOp>(op.getLoc(), left, right, isOuterJoin ? relalg::GroupJoinBehavior::outer : relalg::GroupJoinBehavior::inner, leftKeys, rightKeys, mappedCols, op.getComputedCols());
+            // PlannerOptions::buildSideGroupJoinAggregates: pull the build-side passthrough aggregates
+            // (any/min/max over a build-side column of the same type) out of the probe aggregation.
+            // The GroupJoin build key is duplicate-free, so the one build row's value is the result:
+            // emit it as a build-side renaming (destCol <- buildCol) instead of writing it on every
+            // probe row in the locked reduce.
+            relalg::ColumnSet leftAvailable;
+            if (options.buildSideGroupJoinAggregates) {
+               relalg::AvailabilityCache gjCache;
+               leftAvailable = leftChild.getAvailableColumns(gjCache);
+            }
+            auto aggrReturn = mlir::cast<tuples::ReturnOp>(op.getAggrFunc().front().getTerminator());
+            std::vector<mlir::Attribute> probeComputedCols;
+            std::vector<mlir::Attribute> buildMappingDefs;
+            llvm::SmallVector<bool> dropAggr(op.getComputedCols().size(), false);
+            for (size_t i = 0; i < op.getComputedCols().size(); i++) {
+               auto destDef = mlir::cast<tuples::ColumnDefAttr>(op.getComputedCols()[i]);
+               bool moved = false;
+               auto aggrFn = mlir::dyn_cast_or_null<relalg::AggrFuncOp>(aggrReturn.getResults()[i].getDefiningOp());
+               if (options.buildSideGroupJoinAggregates && aggrFn) {
+                  auto fn = aggrFn.getFn();
+                  if (fn == relalg::AggrFunc::any || fn == relalg::AggrFunc::min || fn == relalg::AggrFunc::max) {
+                     auto sourceRef = aggrFn.getAttr();
+                     if (leftAvailable.contains(&sourceRef.getColumn()) && destDef.getColumn().type == sourceRef.getColumn().type) {
+                        buildMappingDefs.push_back(tuples::ColumnDefAttr::get(&getContext(), destDef.getName(), destDef.getColumnPtr(), builder.getArrayAttr({sourceRef})));
+                        dropAggr[i] = true;
+                        moved = true;
+                     }
+                  }
+               }
+               if (!moved) probeComputedCols.push_back(op.getComputedCols()[i]);
+            }
+            auto groupJoinOp = builder.create<relalg::GroupJoinOp>(op.getLoc(), left, right, isOuterJoin ? relalg::GroupJoinBehavior::outer : relalg::GroupJoinBehavior::inner, leftKeys, rightKeys, mappedCols, builder.getArrayAttr(probeComputedCols), mlir::ArrayAttr{});
+            if (!buildMappingDefs.empty()) groupJoinOp.setBuildMappingAttr(builder.getArrayAttr(buildMappingDefs));
             if (mapOp) {
                mlir::IRMapping mapping;
                mapOp.getPredicate().cloneInto(&groupJoinOp.getMapFunc(), mapping);
@@ -862,6 +901,26 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
             {
                mlir::IRMapping mapping;
                op.getAggrFunc().cloneInto(&groupJoinOp.getAggrFunc(), mapping);
+               // prune the moved passthrough aggregates from the cloned region so it returns exactly
+               // the (probe) computed columns.
+               auto clonedReturn = mlir::cast<tuples::ReturnOp>(groupJoinOp.getAggrFunc().front().getTerminator());
+               std::vector<mlir::Value> keepResults;
+               std::vector<mlir::Operation*> dropOps;
+               for (size_t i = 0; i < dropAggr.size(); i++) {
+                  if (dropAggr[i]) {
+                     dropOps.push_back(clonedReturn.getResults()[i].getDefiningOp());
+                  } else {
+                     keepResults.push_back(clonedReturn.getResults()[i]);
+                  }
+               }
+               if (!dropOps.empty()) {
+                  mlir::OpBuilder b2(clonedReturn);
+                  b2.create<tuples::ReturnOp>(op.getLoc(), keepResults);
+                  clonedReturn.erase();
+                  for (auto* dop : dropOps) {
+                     if (dop && dop->use_empty()) dop->erase();
+                  }
+               }
             }
             {
                mlir::IRMapping mapping;
@@ -882,4 +941,4 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
 };
 } // end anonymous namespace
 
-std::unique_ptr<mlir::Pass> relalg::createOptimizeImplementationsPass() { return std::make_unique<OptimizeImplementations>(); }
+std::unique_ptr<mlir::Pass> relalg::createOptimizeImplementationsPass(const PlannerOptions& options) { return std::make_unique<OptimizeImplementations>(options); }

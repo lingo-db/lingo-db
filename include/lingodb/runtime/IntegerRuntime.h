@@ -2,7 +2,7 @@
 #define LINGODB_RUNTIME_INTEGERRUNTIME_H
 #include "lingodb/runtime/helpers.h"
 namespace lingodb::runtime {
-struct IntegerRuntime {
+struct __attribute__((annotate("alternative_prefix::cuda(\"intRuntime\")"))) IntegerRuntime {
    static int64_t round64(int64_t value, int64_t roundByScale);
    static int32_t round32(int32_t value, int64_t roundByScale);
    static int16_t round16(int16_t value, int64_t roundByScale);

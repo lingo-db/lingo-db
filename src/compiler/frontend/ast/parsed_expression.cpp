@@ -2,6 +2,7 @@
 
 #include "lingodb/compiler/frontend/ast/result_modifier.h"
 
+#include <algorithm>
 #include <cassert>
 namespace lingodb::ast {
 

@@ -42,6 +42,28 @@ class CppGenerator : public lingodb::execution::ExecutionBackend {
                     "#include<math.h>\n"
                     "#include \"lingodb/runtime/helpers.h\"\n"
                     "#include \"lingodb/runtime/Buffer.h\"\n"
+#if GPU_ENABLED == 1
+                    "#include <cuda_runtime.h>\n"
+                    "#include \"src/runtime/GPU/CUDA/Vector.cu\"\n"
+                    "#include \"src/runtime/GPU/CUDA/BumpAllocator.cu\"\n"
+                    "#include \"src/runtime/GPU/CUDA/FlexibleBuffer.cu\"\n"
+                    "#include \"src/runtime/GPU/CUDA/LazyJoinHashtable.cu\"\n"
+                    "#include \"src/runtime/GPU/CUDA/PreAggregationHashTable.cu\"\n"
+                    "#include \"src/runtime/GPU/CUDA/RTDeviceFuncsIface.cu\"\n"
+                    "#include \"src/runtime/GPU/CUDA/OpenAddressingMultiMap.cu\"\n"
+                    "#include \"src/runtime/GPU/CUDA/ArrowFuncs.cu\"\n"
+                    "#include \"src/runtime/GPU/CUDA/GpuColumnBuilder.cu\"\n"
+                    "#ifdef __CUDA_ARCH__\n"
+                    "#include \"src/runtime/GPU/CUDA/StringFuncs.cu\"\n"
+                    "#endif\n"
+                    "extern \"C\" void mgpu_set_allocator(void*alloc) {}\n"
+                    "extern \"C\" void mgpu_set_buffer_space(void*alloc) {\n"
+                    "uint8_t **ptr;\n"
+                    "CHECK_CUDA_ERROR(cudaGetSymbolAddress((void **) &ptr, bufferSpace));\n"
+                    "CHECK_CUDA_ERROR(cudaMemcpy(ptr, &alloc, sizeof(void *), cudaMemcpyHostToDevice));\n"
+                    "}\n"
+                    "extern \"C\" void mgpu_set_launch_caps(intptr_t maxGrid, intptr_t maxBlock) {}\n"
+#endif
                     "namespace runtime=lingodb::runtime;\n"
                     "namespace std {\n"
                     "template <>\n"
@@ -57,7 +79,9 @@ class CppGenerator : public lingodb::execution::ExecutionBackend {
                     "size_t hash_combine(size_t h1, size_t h2){\n"
                     "\treturn (h2 * 1099511628211ull) ^ h1;\n"
                     "}\n"
+#if GPU_ENABLED == 0
                     "extern \"C\" size_t hashVarLenData(runtime::VarLen32);\n"
+#endif
                     ""
                  << std::endl;
       outputFile << translatedModule << std::endl;

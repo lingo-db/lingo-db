@@ -7,13 +7,45 @@
 // Declares llvm::cl::extrahelp.
 #include "llvm/Support/CommandLine.h"
 
+#include "clang/AST/Attr.h"
 #include "clang/ASTMatchers/ASTMatchFinder.h"
 #include "clang/ASTMatchers/ASTMatchers.h"
 
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Casting.h"
+
 #include <cstdio>
 #include <iostream>
-
 #include <optional>
+
+namespace {
+// A helper function to get the value of the cuda attribute
+std::optional<std::string> getCudaAttributeValue(const clang::CXXRecordDecl* decl) {
+   if (!decl) return std::nullopt;
+   if (decl->hasAttrs()) {
+      for (const auto* attr : decl->getAttrs()) {
+         if (auto* annotateAttr = llvm::dyn_cast<clang::AnnotateAttr>(attr)) {
+            llvm::StringRef annotation = annotateAttr->getAnnotation();
+            std::string annStr = annotation.str();
+            const std::string prefix = "alternative_prefix::cuda";
+            if (annStr.size() >= prefix.size() && annStr.compare(0, prefix.size(), prefix) == 0) {
+               size_t start = annStr.find("(\"");
+               if (start != std::string::npos) {
+                  start += 2;
+                  size_t end = annStr.find("\")", start);
+                  if (end != std::string::npos) {
+                     return annStr.substr(start, end - start);
+                  }
+               }
+            }
+         }
+         // Note: other attribute representations could be handled here if needed.
+      }
+   }
+   return std::nullopt;
+}
+} // namespace
+
 using namespace clang;
 using namespace clang::ast_matchers;
 using namespace clang::tooling;
@@ -129,7 +161,7 @@ class MethodPrinter : public MatchFinder::MatchCallback {
    virtual void run(const MatchFinder::MatchResult& result) override {
       if (const CXXRecordDecl* md = result.Nodes.getNodeAs<clang::CXXRecordDecl>("class")) {
          auto* mangleContext = md->getASTContext().createMangleContext();
-
+         auto cudaPrefix = getCudaAttributeValue(md);
          std::string className = md->getNameAsString();
          hStream << "struct " << className << " {\n";
          for (const auto& method : md->getDefinition()->methods()) {
@@ -179,7 +211,12 @@ class MethodPrinter : public MatchFinder::MatchCallback {
             emitTypeCreateFn(hStream, types);
             hStream << ",";
             emitTypeCreateFn(hStream, resTypes);
-            hStream << "," << getPtrFuncName << ");\n";
+            hStream << "," << getPtrFuncName;
+            if (cudaPrefix) {
+               std::string cudaName = cudaPrefix.value() + "_" + methodName;
+               hStream << ", \"" << cudaName << "\"";
+            }
+            hStream << ");\n";
             hStream << "#endif \n";
             cppStream << "void* " << resultNamespace << "::" << className << "::" << getPtrFuncName << "(){  auto x= &" << fullName << ";  return *reinterpret_cast<void**>(&x);}";
          };

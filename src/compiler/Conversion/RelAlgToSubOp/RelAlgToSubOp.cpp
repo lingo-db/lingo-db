@@ -5,6 +5,7 @@
 #include "lingodb/compiler/Dialect/DB/IR/DBDialect.h"
 #include "lingodb/compiler/Dialect/DB/IR/DBOps.h"
 #include "lingodb/compiler/Dialect/PyInterp/PyInterpDialect.h"
+#include "lingodb/compiler/Dialect/RelAlg/FunctionalDependencies.h"
 #include "lingodb/compiler/Dialect/RelAlg/IR/RelAlgDialect.h"
 #include "lingodb/compiler/Dialect/RelAlg/IR/RelAlgOps.h"
 #include "lingodb/compiler/Dialect/SubOperator/SubOperatorDialect.h"
@@ -49,7 +50,8 @@ struct RelalgToSubOpLoweringPass
    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RelalgToSubOpLoweringPass)
    virtual llvm::StringRef getArgument() const override { return "to-subop"; }
 
-   RelalgToSubOpLoweringPass() {}
+   relalg::PlannerOptions options;
+   explicit RelalgToSubOpLoweringPass(const relalg::PlannerOptions& options = {}) : options(options) {}
    void getDependentDialects(DialectRegistry& registry) const override {
       registry.insert<LLVM::LLVMDialect, db::DBDialect, scf::SCFDialect, mlir::cf::ControlFlowDialect, util::UtilDialect, memref::MemRefDialect, arith::ArithDialect, relalg::RelAlgDialect, subop::SubOperatorDialect>();
    }
@@ -1094,7 +1096,16 @@ std::pair<mlir::Block*, mlir::ArrayAttr> createVerifyEqFnForTuple(mlir::Conversi
    return {helper.getMapBlock(), helper.getColRefs()};
 }
 
-static mlir::Value translateHJ(mlir::Value left, mlir::Value right, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Location loc, std::function<mlir::Value(mlir::Value, mlir::ConversionPatternRewriter& rewriter)> fn) {
+// GPU buffering correctness: the per-warp buffer that InsertGPUWarpBuffersPass
+// inserts after a join's scan_list only stays within its fixed 2 x warp-size
+// slots when each probe yields <=1 match -- otherwise one outer row's
+// warp-summed fan-out overruns it (silent cross-warp corruption, e.g. q9). The
+// `buildKeyUnique` attr (stamped by the relalg StampSingleMatch pass while the
+// PK / FunctionalDependencies are still available) marks exactly those joins;
+// translateNL/translateNLWithMarker read it and stamp the produced scan_list
+// `single_match`, which is the gate the pass checks. Growing joins fall back
+// to the (correct, if divergent) inline path.
+static mlir::Value translateHJ(mlir::Value left, mlir::Value right, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Location loc, std::function<mlir::Value(mlir::Value, mlir::ConversionPatternRewriter& rewriter)> fn, bool buildKeyUnique = false, bool selectiveProbe = false) {
    auto keyColumns = relalg::ColumnSet::fromArrayAttr(hashRight);
    MaterializationHelper keyHelper(hashRight, rewriter.getContext());
    auto valueColumns = columns;
@@ -1111,6 +1122,9 @@ static mlir::Value translateHJ(mlir::Value left, mlir::Value right, mlir::ArrayA
    auto [entryDef, entryRef] = createColumn(entryRefType, "lookup", "entryref");
    auto afterLookup = rewriter.create<subop::LookupOp>(loc, tuples::TupleStreamType::get(rewriter.getContext()), left, multiMap, hashLeft, listDef);
    afterLookup.getEqFn().push_back(createEqFn(rewriter, hashRight, hashLeft, nullsEqual, loc));
+   // Mark a selective probe (build << probe -> most probe rows miss): InsertGPUWarpBuffersPass uses
+   // this to insert a bloom prefilter + buffering (subop.filter_empty_list) and densify the join.
+   if (selectiveProbe) afterLookup->setAttr("subop_selective_probe", rewriter.getUnitAttr());
    auto nestedMapOp = rewriter.create<subop::NestedMapOp>(loc, tuples::TupleStreamType::get(rewriter.getContext()), afterLookup, rewriter.getArrayAttr(listRef));
    auto* b = new Block;
    mlir::Value tuple = b->addArgument(tuples::TupleType::get(rewriter.getContext()), loc);
@@ -1119,7 +1133,9 @@ static mlir::Value translateHJ(mlir::Value left, mlir::Value right, mlir::ArrayA
    {
       mlir::OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPointToStart(b);
-      mlir::Value scan = rewriter.create<subop::ScanListOp>(loc, list, entryDef);
+      auto scanListOp = rewriter.create<subop::ScanListOp>(loc, list, entryDef);
+      if (buildKeyUnique) scanListOp->setAttr("single_match", rewriter.getUnitAttr());
+      mlir::Value scan = scanListOp.getRes();
       mlir::Value gathered = rewriter.create<subop::GatherOp>(loc, scan, entryRef, keyHelper.createStateColumnMapping(valueHelper.getRawDefMapping()));
       mlir::Value combined = rewriter.create<subop::CombineTupleOp>(loc, gathered, tuple);
       rewriter.create<tuples::ReturnOp>(loc, fn(combined, rewriter));
@@ -1204,9 +1220,11 @@ static mlir::Value translateINLJ(mlir::Value left, mlir::Value right, mlir::Arra
    }
    return nestedMapOp.getRes();
 }
-static mlir::Value translateNL(mlir::Value left, mlir::Value right, bool useHash, bool useIndexNestedLoop, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Operation* op, std::function<mlir::Value(mlir::Value, mlir::ConversionPatternRewriter& rewriter)> fn) {
+static mlir::Value translateNL(mlir::Value left, mlir::Value right, bool useHash, bool useIndexNestedLoop, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Operation* op, std::function<mlir::Value(mlir::Value, mlir::ConversionPatternRewriter& rewriter)> fn, bool selectiveProbe = false) {
+   // buildKeyUnique was stamped on the join op by the RelAlg StampSingleMatch pass.
+   bool buildKeyUnique = op && op->hasAttr("buildKeyUnique");
    if (useHash) {
-      return translateHJ(left, right, nullsEqual, hashLeft, hashRight, columns, rewriter, op->getLoc(), fn);
+      return translateHJ(left, right, nullsEqual, hashLeft, hashRight, columns, rewriter, op->getLoc(), fn, buildKeyUnique, selectiveProbe);
    } else if (useIndexNestedLoop) {
       return translateINLJ(left, right, nullsEqual, hashLeft, hashRight, columns, rewriter, op, fn);
    } else {
@@ -1245,7 +1263,7 @@ static std::pair<mlir::Value, mlir::Value> translateNLJWithMarker(mlir::Value le
    return {nestedMapOp.getRes(), rewriter.create<subop::ScanOp>(loc, vector, helper.createStateColumnMapping())};
 }
 
-static std::pair<mlir::Value, mlir::Value> translateHJWithMarker(mlir::Value left, mlir::Value right, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Location loc, tuples::ColumnDefAttr markerDefAttr, std::function<mlir::Value(mlir::Value, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr, subop::Member markerMember)> fn) {
+static std::pair<mlir::Value, mlir::Value> translateHJWithMarker(mlir::Value left, mlir::Value right, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Location loc, tuples::ColumnDefAttr markerDefAttr, std::function<mlir::Value(mlir::Value, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr, subop::Member markerMember)> fn, bool buildKeyUnique = false) {
    auto keyColumns = relalg::ColumnSet::fromArrayAttr(hashLeft);
    MaterializationHelper keyHelper(hashLeft, rewriter.getContext());
    auto valueColumns = columns;
@@ -1273,7 +1291,9 @@ static std::pair<mlir::Value, mlir::Value> translateHJWithMarker(mlir::Value lef
    {
       mlir::OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPointToStart(b);
-      mlir::Value scan = rewriter.create<subop::ScanListOp>(loc, list, entryDef);
+      auto scanListOp = rewriter.create<subop::ScanListOp>(loc, list, entryDef);
+      if (buildKeyUnique) scanListOp->setAttr("single_match", rewriter.getUnitAttr());
+      mlir::Value scan = scanListOp.getRes();
       mlir::Value gathered = rewriter.create<subop::GatherOp>(loc, scan, entryRef, keyHelper.createStateColumnMapping(valueHelper.createStateColumnMapping({}, {flagMember}).getMapping()));
       mlir::Value combined = rewriter.create<subop::CombineTupleOp>(loc, gathered, tuple);
       auto res = fn(combined, tuple, rewriter, entryRef, flagMember);
@@ -1285,9 +1305,12 @@ static std::pair<mlir::Value, mlir::Value> translateHJWithMarker(mlir::Value lef
    }
    return {nestedMapOp.getRes(), rewriter.create<subop::ScanOp>(loc, multiMap, keyHelper.createStateColumnMapping(valueHelper.getRawDefMapping()))};
 }
-static std::pair<mlir::Value, mlir::Value> translateNLWithMarker(mlir::Value left, mlir::Value right, bool useHash, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Location loc, tuples::ColumnDefAttr markerDefAttr, std::function<mlir::Value(mlir::Value, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr, Member markerMember)> fn) {
+static std::pair<mlir::Value, mlir::Value> translateNLWithMarker(mlir::Value left, mlir::Value right, bool useHash, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Operation* joinOp, tuples::ColumnDefAttr markerDefAttr, std::function<mlir::Value(mlir::Value, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr, Member markerMember)> fn) {
+   auto loc = joinOp->getLoc();
+   // buildKeyUnique was stamped on the join op by the RelAlg StampSingleMatch pass.
+   bool buildKeyUnique = joinOp->hasAttr("buildKeyUnique");
    if (useHash) {
-      return translateHJWithMarker(left, right, nullsEqual, hashLeft, hashRight, columns, rewriter, loc, markerDefAttr, fn);
+      return translateHJWithMarker(left, right, nullsEqual, hashLeft, hashRight, columns, rewriter, loc, markerDefAttr, fn, buildKeyUnique);
    } else {
       return translateNLJWithMarker(left, right, columns, rewriter, loc, markerDefAttr, fn);
    }
@@ -1301,6 +1324,14 @@ static mlir::Value anyTuple(mlir::Value stream, tuples::ColumnDefAttr markerDefA
    auto afterLookup = rewriter.create<subop::LookupOp>(loc, tuples::TupleStreamType::get(rewriter.getContext()), mapped, markerState, rewriter.getArrayAttr({}), referenceDefAttr);
    rewriter.create<subop::ScatterOp>(loc, afterLookup, referenceRefAttr, createColumnRefMemberMappingAttr(rewriter.getContext(), {{markerName, colManager.createRef(boolColumn)}}));
    return rewriter.create<subop::ScanOp>(loc, markerState, createColumnDefMemberMappingAttr(rewriter.getContext(), {{markerName, markerDefAttr}}));
+}
+
+// Estimated output cardinality stamped on a relational op by the join-order optimizer; 0 if absent.
+static double estimatedRows(mlir::Operation* op) {
+   if (!op) return 0.0;
+   if (auto f = op->getAttrOfType<mlir::FloatAttr>("rows")) return f.getValueAsDouble();
+   if (auto i = op->getAttrOfType<mlir::IntegerAttr>("rows")) return static_cast<double>(i.getInt());
+   return 0.0;
 }
 
 class CrossProductLowering : public OpConversionPattern<relalg::CrossProductOp> {
@@ -1319,10 +1350,11 @@ class CrossProductLowering : public OpConversionPattern<relalg::CrossProductOp> 
 };
 class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
    const RequiredColumnsMap& requiredColumns;
+   bool markSelectiveProbes;
 
    public:
-   InnerJoinNLLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns)
-      : OpConversionPattern<relalg::InnerJoinOp>(typeConverter, context), requiredColumns(requiredColumns) {}
+   InnerJoinNLLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns, bool markSelectiveProbes)
+      : OpConversionPattern<relalg::InnerJoinOp>(typeConverter, context), requiredColumns(requiredColumns), markSelectiveProbes(markSelectiveProbes) {}
 
    LogicalResult matchAndRewrite(relalg::InnerJoinOp innerJoinOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
       auto loc = innerJoinOp->getLoc();
@@ -1331,9 +1363,10 @@ class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
       auto rightHash = innerJoinOp->getAttrOfType<mlir::ArrayAttr>("rightHash");
       auto leftHash = innerJoinOp->getAttrOfType<mlir::ArrayAttr>("leftHash");
       auto nullsEqual = innerJoinOp->getAttrOfType<mlir::ArrayAttr>("nullsEqual");
-      rewriter.replaceOp(innerJoinOp, translateNL(adaptor.getRight(), adaptor.getLeft(), useHash, useIndexNestedLoop, nullsEqual, rightHash, leftHash, requiredColumns.lookup(mlir::cast<Operator>(innerJoinOp.getLeft().getDefiningOp())), rewriter, innerJoinOp, [loc, &innerJoinOp](mlir::Value v, mlir::ConversionPatternRewriter& rewriter) -> mlir::Value {
-                            return translateSelection(v, innerJoinOp.getPredicate(), rewriter, loc);
-                         }));
+      double probeRows = estimatedRows(innerJoinOp.getRight().getDefiningOp());
+      double buildRows = estimatedRows(innerJoinOp.getLeft().getDefiningOp());
+      bool selectiveProbe = markSelectiveProbes && useHash && probeRows > 0.0 && buildRows > 0.0 && (buildRows / probeRows < 0.7);
+      rewriter.replaceOp(innerJoinOp, translateNL(adaptor.getRight(), adaptor.getLeft(), useHash, useIndexNestedLoop, nullsEqual, rightHash, leftHash, requiredColumns.lookup(mlir::cast<Operator>(innerJoinOp.getLeft().getDefiningOp())), rewriter, innerJoinOp, [loc, &innerJoinOp](mlir::Value v, mlir::ConversionPatternRewriter& rewriter) -> mlir::Value { return translateSelection(v, innerJoinOp.getPredicate(), rewriter, loc); }, selectiveProbe));
       return success();
    }
 };
@@ -1361,7 +1394,7 @@ class SemiJoinLowering : public OpConversionPattern<relalg::SemiJoinOp> {
                             }));
       } else {
          auto [flagAttrDef, flagAttrRef] = createColumn(rewriter.getI1Type(), "materialized", "marker");
-         auto [_, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(semiJoinOp.getLeft().getDefiningOp())), rewriter, loc, flagAttrDef, [loc, &semiJoinOp](mlir::Value v, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
+         auto [_, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(semiJoinOp.getLeft().getDefiningOp())), rewriter, semiJoinOp, flagAttrDef, [loc, &semiJoinOp](mlir::Value v, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
             auto filtered = translateSelection(v, semiJoinOp.getPredicate(), rewriter, loc);
             auto [markerDefAttr, markerRefAttr] = createColumn(rewriter.getI1Type(), "marker", "marker");
             auto afterBool = mapBool(filtered, rewriter, loc, true, &markerDefAttr.getColumn());
@@ -1395,7 +1428,7 @@ class MarkJoinLowering : public OpConversionPattern<relalg::MarkJoinOp> {
                                return anyTuple(filtered, markJoinOp.getMarkattr(), rewriter, loc);
                             }));
       } else {
-         auto [_, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(markJoinOp.getLeft().getDefiningOp())), rewriter, loc, markJoinOp.getMarkattr(), [loc, &markJoinOp](mlir::Value v, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
+         auto [_, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(markJoinOp.getLeft().getDefiningOp())), rewriter, markJoinOp, markJoinOp.getMarkattr(), [loc, &markJoinOp](mlir::Value v, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
             auto filtered = translateSelection(v, markJoinOp.getPredicate(), rewriter, loc);
             auto [markerDefAttr, markerRefAttr] = createColumn(rewriter.getI1Type(), "marker", "marker");
             auto afterBool = mapBool(filtered, rewriter, loc, true, &markerDefAttr.getColumn());
@@ -1431,7 +1464,7 @@ class AntiSemiJoinLowering : public OpConversionPattern<relalg::AntiSemiJoinOp> 
                             }));
       } else {
          auto [flagAttrDef, flagAttrRef] = createColumn(rewriter.getI1Type(), "materialized", "marker");
-         auto [_, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(antiSemiJoinOp.getLeft().getDefiningOp())), rewriter, loc, flagAttrDef, [loc, &antiSemiJoinOp](mlir::Value v, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
+         auto [_, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(antiSemiJoinOp.getLeft().getDefiningOp())), rewriter, antiSemiJoinOp, flagAttrDef, [loc, &antiSemiJoinOp](mlir::Value v, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
             auto filtered = translateSelection(v, antiSemiJoinOp.getPredicate(), rewriter, loc);
             auto [markerDefAttr, markerRefAttr] = createColumn(rewriter.getI1Type(), "marker", "marker");
             auto afterBool = mapBool(filtered, rewriter, loc, true, &markerDefAttr.getColumn());
@@ -1460,7 +1493,7 @@ class FullOuterJoinLowering : public OpConversionPattern<relalg::FullOuterJoinOp
       auto nullsEqual = fullOuterJoinOp->getAttrOfType<mlir::ArrayAttr>("nullsEqual");
 
       auto [flagAttrDef, flagAttrRef] = createColumn(rewriter.getI1Type(), "materialized", "marker");
-      auto [stream, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(fullOuterJoinOp.getLeft().getDefiningOp())), rewriter, loc, flagAttrDef, [loc, &fullOuterJoinOp, leftColumns, rightColumns](mlir::Value v, mlir::Value tuple, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
+      auto [stream, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(fullOuterJoinOp.getLeft().getDefiningOp())), rewriter, fullOuterJoinOp, flagAttrDef, [loc, &fullOuterJoinOp, leftColumns, rightColumns](mlir::Value v, mlir::Value tuple, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
          auto filtered = translateSelection(v, fullOuterJoinOp.getPredicate(), rewriter, loc);
          auto [markerDefAttr, markerRefAttr] = createColumn(rewriter.getI1Type(), "marker", "marker");
          auto afterBool = mapBool(filtered, rewriter, loc, true, &markerDefAttr.getColumn());
@@ -1510,7 +1543,7 @@ class OuterJoinLowering : public OpConversionPattern<relalg::OuterJoinOp> {
                             }));
       } else {
          auto [flagAttrDef, flagAttrRef] = createColumn(rewriter.getI1Type(), "materialized", "marker");
-         auto [stream, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(outerJoinOp.getLeft().getDefiningOp())), rewriter, loc, flagAttrDef, [loc, &outerJoinOp](mlir::Value v, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
+         auto [stream, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(outerJoinOp.getLeft().getDefiningOp())), rewriter, outerJoinOp, flagAttrDef, [loc, &outerJoinOp](mlir::Value v, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
             auto filtered = translateSelection(v, outerJoinOp.getPredicate(), rewriter, loc);
             auto [markerDefAttr, markerRefAttr] = createColumn(rewriter.getI1Type(), "marker", "marker");
             auto afterBool = mapBool(filtered, rewriter, loc, true, &markerDefAttr.getColumn());
@@ -1569,7 +1602,7 @@ class SingleJoinLowering : public OpConversionPattern<relalg::SingleJoinOp> {
                             }));
       } else {
          auto [flagAttrDef, flagAttrRef] = createColumn(rewriter.getI1Type(), "materialized", "marker");
-         auto [stream, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(singleJoinOp.getLeft().getDefiningOp())), rewriter, loc, flagAttrDef, [loc, &singleJoinOp](mlir::Value v, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
+         auto [stream, scan] = translateNLWithMarker(adaptor.getLeft(), adaptor.getRight(), useHash, nullsEqual, leftHash, rightHash, requiredColumns.lookup(mlir::cast<Operator>(singleJoinOp.getLeft().getDefiningOp())), rewriter, singleJoinOp, flagAttrDef, [loc, &singleJoinOp](mlir::Value v, mlir::Value, mlir::ConversionPatternRewriter& rewriter, tuples::ColumnRefAttr ref, Member flagMember) -> mlir::Value {
             auto filtered = translateSelection(v, singleJoinOp.getPredicate(), rewriter, loc);
             auto [markerDefAttr, markerRefAttr] = createColumn(rewriter.getI1Type(), "marker", "marker");
             auto afterBool = mapBool(filtered, rewriter, loc, true, &markerDefAttr.getColumn());
@@ -2769,10 +2802,25 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
       std::vector<mlir::Location> valueLocations;
       DefMappingCollector defMapping;
       DefMappingCollector additionalColsDefMapping;
+      DefMappingCollector probeGatherDefMapping; // subset of additional cols the probe actually reads
       std::vector<size_t> additionalColsMemberIdx;
       std::vector<Attribute> additionalColsRefs;
       std::vector<mlir::Type> additionalColsTypes;
       std::vector<mlir::Location> additionalColsLocations;
+      // A build column that is only a build-side passthrough source (any/min/max moved to build_mapping)
+      // is stored + scanned but NOT needed on the probe -> exclude it from the per-probe-row gather.
+      relalg::ColumnSet probeUsedCols;
+      groupJoinOp.getPredicate().walk([&](tuples::GetColumnOp g) { probeUsedCols.insert(&g.getAttr().getColumn()); });
+      groupJoinOp.getMapFunc().walk([&](tuples::GetColumnOp g) { probeUsedCols.insert(&g.getAttr().getColumn()); });
+      relalg::ColumnSet buildMappingSources;
+      if (auto bm = groupJoinOp.getBuildMapping()) {
+         for (auto a : *bm) {
+            auto d = mlir::cast<tuples::ColumnDefAttr>(a);
+            for (auto e : mlir::cast<mlir::ArrayAttr>(d.getFromExisting())) {
+               buildMappingSources.insert(&mlir::cast<tuples::ColumnRefAttr>(e).getColumn());
+            }
+         }
+      }
       tuples::ColumnRefAttr marker;
       Member markerMember;
       if (groupJoinOp.getBehavior() == relalg::GroupJoinBehavior::inner) {
@@ -2790,6 +2838,9 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
          auto def = colManager.createDef(c);
          defMapping.push_back({member, def});
          additionalColsDefMapping.push_back({member, def});
+         if (!buildMappingSources.contains(c) || probeUsedCols.contains(c)) {
+            probeGatherDefMapping.push_back({member, def});
+         }
          additionalColsMemberIdx.push_back(members.size() - 1);
          additionalColsRefs.push_back(colManager.createRef(c));
          valueTypes.push_back(c->type);
@@ -2906,8 +2957,8 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
          }
          renameRightDefs.push_back(tuples::ColumnDefAttr::get(getContext(), rightAttr.getName(), rightAttr.getColumnPtr(), rewriter.getArrayAttr(leftAttr)));
       }
-      if (!additionalColsDefMapping.empty()) {
-         unwrap = rewriter.create<subop::GatherOp>(loc, unwrap, unwrappedAggrRef, createColumnDefMemberMappingAttr(getContext(), additionalColsDefMapping));
+      if (!probeGatherDefMapping.empty()) {
+         unwrap = rewriter.create<subop::GatherOp>(loc, unwrap, unwrappedAggrRef, createColumnDefMemberMappingAttr(getContext(), probeGatherDefMapping));
       }
       unwrap = rewriter.create<subop::RenamingOp>(loc, unwrap, rewriter.getArrayAttr(renameLeftDefs));
       auto filtered = translateSelection(unwrap, groupJoinOp.getPredicate(), rewriter, loc);
@@ -2940,6 +2991,14 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
       }
       performAggrFuncReduce(loc, rewriter, distAggrFuncs, unwrappedAggrRef, filtered, reduceNames, defMapping);
 
+      // Build-side passthrough columns (any/min/max over a build column): the build value is already
+      // stored as an additional column (gjval) and emitted by the scan; produce the aggregate's output
+      // column as a renaming of that stored build column -- no per-probe-row reduce needed.
+      if (auto bm = groupJoinOp.getBuildMapping()) {
+         for (auto attr : *bm) {
+            renameRightDefs.push_back(attr);
+         }
+      }
       mlir::Value scan = rewriter.create<subop::ScanOp>(loc, state, createColumnDefMemberMappingAttr(rewriter.getContext(), defMapping));
       if (groupJoinOp.getBehavior() == relalg::GroupJoinBehavior::inner) {
          scan = rewriter.create<subop::FilterOp>(loc, scan, subop::FilterSemantic::all_true, rewriter.getArrayAttr(marker));
@@ -3067,7 +3126,7 @@ void RelalgToSubOpLoweringPass::runOnOperation() {
    patterns.insert<ConstRelationLowering>(typeConverter, ctxt);
    patterns.insert<MarkJoinLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<CrossProductLowering>(typeConverter, ctxt, requiredColumns);
-   patterns.insert<InnerJoinNLLowering>(typeConverter, ctxt, requiredColumns);
+   patterns.insert<InnerJoinNLLowering>(typeConverter, ctxt, requiredColumns, options.markSelectiveProbes);
    patterns.insert<AggregationLowering>(typeConverter, ctxt);
    patterns.insert<WindowLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<SemiJoinLowering>(typeConverter, ctxt, requiredColumns);
@@ -3089,11 +3148,11 @@ void RelalgToSubOpLoweringPass::runOnOperation() {
 }
 } //namespace
 std::unique_ptr<mlir::Pass>
-relalg::createLowerToSubOpPass() {
-   return std::make_unique<RelalgToSubOpLoweringPass>();
+relalg::createLowerToSubOpPass(const PlannerOptions& options) {
+   return std::make_unique<RelalgToSubOpLoweringPass>(options);
 }
-void relalg::createLowerRelAlgToSubOpPipeline(mlir::OpPassManager& pm) {
-   pm.addPass(relalg::createLowerToSubOpPass());
+void relalg::createLowerRelAlgToSubOpPipeline(mlir::OpPassManager& pm, const PlannerOptions& options) {
+   pm.addPass(relalg::createLowerToSubOpPass(options));
 }
 void relalg::registerRelAlgToSubOpConversionPasses() {
    ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
@@ -3102,5 +3161,5 @@ void relalg::registerRelAlgToSubOpConversionPasses() {
    mlir::PassPipelineRegistration<EmptyPipelineOptions>(
       "lower-relalg-to-subop",
       "",
-      relalg::createLowerRelAlgToSubOpPipeline);
+      [](mlir::OpPassManager& pm) { relalg::createLowerRelAlgToSubOpPipeline(pm); });
 }

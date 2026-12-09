@@ -14,6 +14,13 @@
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVM.h"
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVMPass.h"
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
+#if CUDA_GPU_ENABLED == 1
+#ifdef LINGODB_GPU_CUDA
+#include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
+#else
+#include "mlir/Conversion/GPUToROCDL/GPUToROCDLPass.h"
+#endif
+#endif
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -25,7 +32,9 @@
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Target/LLVMIR/Import.h"
+#include "mlir/Transforms/Passes.h"
 
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/ExecutionEngine/ObjectCache.h"
@@ -33,6 +42,7 @@
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
 #include "llvm/ExecutionEngine/SectionMemoryManager.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Path.h"
@@ -642,12 +652,22 @@ static void linkStatic(LLVMBackend* engine, execution::Error& error, execution::
    }
    return;
 }
-#if GPU_ENABLED == 1
-static bool lowerToLLVMWithGPU(mlir::ModuleOp& moduleOp, bool verify) {
+#if CUDA_GPU_ENABLED == 1
+//#define GPU_DEBUGGING
+static bool lowerToLLVMWithGPU(mlir::ModuleOp& moduleOp, bool verify,
+                               std::shared_ptr<execution::SnapshotState> serializationState) {
+#ifdef LINGODB_GPU_CUDA
    LLVMInitializeNVPTXTarget();
    LLVMInitializeNVPTXTargetInfo();
    LLVMInitializeNVPTXTargetMC();
    LLVMInitializeNVPTXAsmPrinter();
+#else
+   LLVMInitializeAMDGPUTarget();
+   LLVMInitializeAMDGPUTargetInfo();
+   LLVMInitializeAMDGPUTargetMC();
+   LLVMInitializeAMDGPUAsmPrinter();
+   LLVMInitializeAMDGPUAsmParser();
+#endif
    std::string error;
    auto targetTriple = llvm::sys::getDefaultTargetTriple();
 
@@ -671,46 +691,221 @@ static bool lowerToLLVMWithGPU(mlir::ModuleOp& moduleOp, bool verify) {
    }
 
    // Retrieve the data layout from the TargetMachine.
+#ifdef LINGODB_GPU_CUDA
+   // NVPTX agrees with the host on i128 alignment, so the host layout is used as-is.
    const llvm::DataLayout& dataLayout = targetMachine->createDataLayout();
+#else
+   //
+   // The GPU kernels are serialized with the AMDGPU LLVM data layout, which OMITS an i128
+   // entry, so LLVM derives i128's alignment from `i64:64` == 8 bytes. The host data layout
+   // (used below for MLIR's util.dataLayout) instead aligns i128 to 16. That disagreement
+   // silently corrupts any storage tuple containing an i128 (a VarLen32 string): MLIR's
+   // size/offset math (SizeOf, BufferCreate/BufferGetLen, the read-out member offsets) sizes
+   // {i32,i128} as 32 with the string at offset 16, while the AMDGPU codegen GEP that actually
+   // writes the row places it at offset 8. A sorted row's string is then written at one offset
+   // and read at another -> a garbage length that hangs string ORDER BY / mixed-column sorts.
+   //
+   // The AMDGPU code-object layout (offset 8) cannot be overridden from here -- the ROCDL
+   // serializer ignores a module `llvm.data_layout` and a nested `dlti.dl_spec` fails the
+   // "combines with enclosing layout" check. So make MLIR agree with the backend instead: pin
+   // i128 to 8-byte alignment in util.dataLayout. gfx90a handles a 128-bit load/store at an
+   // 8-aligned address correctly (verified), so this is safe; everything then uses one layout.
+   std::string hostDlStr = targetMachine->createDataLayout().getStringRepresentation();
+   {
+      // force i128 to 8-byte (64-bit) alignment to match the AMDGPU code object
+      auto pos = hostDlStr.find("-i128:");
+      if (pos != std::string::npos) {
+         auto end = hostDlStr.find('-', pos + 1);
+         hostDlStr.replace(pos, (end == std::string::npos ? hostDlStr.size() : end) - pos, "-i128:64");
+      } else if (auto p64 = hostDlStr.find("-i64:64"); p64 != std::string::npos) {
+         hostDlStr.insert(p64 + std::string("-i64:64").size(), "-i128:64");
+      }
+   }
+   llvm::DataLayout dataLayout(hostDlStr);
+#endif
    mlir::Attribute dataLayoutSpec = mlir::translateDataLayout(dataLayout, moduleOp->getContext());
    moduleOp->setAttr("util.dataLayout", dataLayoutSpec);
 
    mlir::PassManager pm2(moduleOp->getContext());
    pm2.enableVerifier(verify);
+   lingodb::execution::addLingoDBInstrumentation(pm2, serializationState);
 
-   // pm2.enableIRPrinting();
+   //pm2.enableIRPrinting();
+   pm2.addPass(lingodb::compiler::createCanonicalizerPass());
 
    pm2.addPass(util::createUtilToLLVMPass());
    pm2.addPass(mlir::createConvertSCFToCFPass());
    // pm2.addPass(mlir::createGpuLauchSinkIndexComputationsPass());
    pm2.addPass(mlir::createConvertIndexToLLVMPass());
+
    // pm2.addPass(mlir::createGpuKernelOutliningPass());
    llvm::SmallVector<std::string> linkFiles = {std::string(GPU_BC_DIR) + "/RTDeviceFuncs.bc"};
+#ifdef LINGODB_GPU_CUDA
    pm2.addPass(mlir::createGpuNVVMAttachTarget(mlir::GpuNVVMAttachTargetOptions{
       .chip = lingodb::runtime::gpu::getChipStr(),
-      .optLevel = 3,
+      // O1 here on purpose: the driver's PTX->SASS JIT re-optimizes at O3 afterwards,
+      // so a second full opt pipeline in the serializer is wasted compile time.
+      .optLevel = [] { const char* e = std::getenv("LINGODB_GPU_OPTLEVEL"); return e ? (unsigned) atoi(e) : 1u; }(),
+#ifdef GPU_DEBUGGING
+      .features = "+ptx80",
+      .optLevel = 0,
+#endif
       .linkLibs = linkFiles,
    }));
+#else
+   pm2.addPass(mlir::createGpuROCDLAttachTarget(mlir::GpuROCDLAttachTargetOptions{
+      .chip = lingodb::runtime::gpu::getChipStr(),
+#ifdef GPU_DEBUGGING
+      .optLevel = 0,
+#else
+      // NVVM runs this pipeline at O1 because the driver's PTX->SASS JIT re-optimizes at
+      // O3 afterwards. ROCDL has no such second stage -- the code object emitted here is
+      // what the GPU executes -- so keep O3 (override with LINGODB_GPU_OPTLEVEL).
+      .optLevel = [] { const char* e = std::getenv("LINGODB_GPU_OPTLEVEL"); return e ? (unsigned) atoi(e) : 3u; }(),
+#endif
+      // gfx90a (CDNA2) is a wave64 part; the device runtime is built for 64-lane
+      // wavefronts, so the JIT'd kernels must be too.
+      .wave64Flag = true,
+      .linkLibs = linkFiles,
+   }));
+#endif
+#ifndef GPU_DEBUGGING
    pm2.addNestedPass<mlir::gpu::GPUModuleOp>(mlir::createStripDebugInfoPass());
+#endif
+#ifdef LINGODB_GPU_CUDA
    pm2.addNestedPass<mlir::gpu::GPUModuleOp>(mlir::createConvertGpuOpsToNVVMOps());
+#else
+   pm2.addNestedPass<mlir::gpu::GPUModuleOp>(mlir::createLowerGpuOpsToROCDLOpsPass(
+      lingodb::runtime::gpu::getChipStr(), mlir::kDeriveIndexBitwidthFromDataLayout,
+      /*useBarePtrCallConv=*/false, mlir::gpu::amd::Runtime::HIP));
+#endif
    pm2.addNestedPass<mlir::gpu::GPUModuleOp>(mlir::createConvertIndexToLLVMPass());
    pm2.addNestedPass<mlir::gpu::GPUModuleOp>(mlir::createReconcileUnrealizedCastsPass());
    pm2.addPass(mlir::createGpuToLLVMConversionPass());
-   pm2.addPass(mlir::createGpuModuleToBinaryPass(mlir::GpuModuleToBinaryPassOptions{.cmdOptions = ""}));
-
-   pm2.addPass(mlir::createConvertControlFlowToLLVMPass());
-   pm2.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
-   pm2.addPass(mlir::createArithToLLVMConversionPass());
-   pm2.addPass(mlir::createReconcileUnrealizedCastsPass());
-   pm2.addPass(mlir::createConvertFuncToLLVMPass());
-   pm2.addPass(mlir::createReconcileUnrealizedCastsPass());
-   pm2.addPass(mlir::createCSEPass());
+   pm2.nest<mlir::gpu::GPUModuleOp>().nest<mlir::LLVM::LLVMFuncOp>().addPass(mlir::createMem2Reg());
+   const bool gpuTiming = std::getenv("LINGODB_GPU_TIMING") != nullptr;
+   auto t_pm2_0 = std::chrono::high_resolution_clock::now();
    if (mlir::failed(pm2.run(moduleOp))) {
       return false;
+   }
+   if (gpuTiming) {
+      auto ms = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::high_resolution_clock::now() - t_pm2_0).count() / 1000.0;
+      llvm::errs() << "[gpu-timing] pm2 (UtilToLLVM + ROCDL attach/link RTDeviceFuncs.bc + LowerGpuToROCDL): " << ms << " ms\n";
+   }
+#ifndef LINGODB_GPU_CUDA
+   // Without an explicit rocdl.flat_work_group_size, the ROCDL->LLVM translation stamps the AMDGPU
+   // default "amdgpu-flat-work-group-size"="1,256" on every kernel, capping both the launch and the
+   // occupancy auto-sizer's block sweep (maxPotentialBlockSize) at 256 threads. Our JIT kernels are
+   // register-light enough to run at the HW max of 1024 threads/block; declaring the wider range lets
+   // the auto-sizer pick fatter blocks (16 waves/block -> few resident blocks per CU). That matters
+   // for the lock-serialized scalar-aggregation (SimpleState) merge, where the block count == the
+   // number of blocks contending one global lock.
+   moduleOp.walk([&](mlir::LLVM::LLVMFuncOp f) {
+      if (!f->hasAttr("rocdl.kernel")) return;
+      f->setAttr("rocdl.flat_work_group_size", mlir::StringAttr::get(f.getContext(), "1,1024"));
+   });
+#endif
+#ifdef GPU_DEBUGGING
+
+   if (auto moduleFileLineLoc = mlir::dyn_cast_or_null<mlir::FileLineColLoc>(moduleOp.getLoc())) {
+      std::string lastSnapShotFile = moduleFileLineLoc.getFilename().str();
+      auto fileAttr = mlir::LLVM::DIFileAttr::get(moduleOp->getContext(), lastSnapShotFile, std::filesystem::current_path().string());
+      auto compileUnitAttr = mlir::LLVM::DICompileUnitAttr::get(mlir::DistinctAttr::create(mlir::UnitAttr::get(moduleOp->getContext())), static_cast<uint8_t>(llvm::dwarf::DW_LANG_C), fileAttr, mlir::StringAttr::get(moduleOp->getContext(), "LingoDB"), true, mlir::LLVM::DIEmissionKind::Full);
+
+      moduleOp.walk([&](mlir::gpu::GPUModuleOp module) {
+         module->walk([&](mlir::LLVM::LLVMFuncOp funcOp) {
+            mlir::DistinctAttr id;
+            mlir::LLVM::DICompileUnitAttr compileUnitAt;
+            auto subprogramFlags = mlir::LLVM::DISubprogramFlags::Optimized;
+            if (!funcOp.isExternal()) {
+               id = mlir::DistinctAttr::create(mlir::UnitAttr::get(module.getContext()));
+               subprogramFlags = subprogramFlags | mlir::LLVM::DISubprogramFlags::Definition;
+               compileUnitAt = compileUnitAttr;
+            }
+            auto subroutineType = mlir::LLVM::DISubroutineTypeAttr::get(module->getContext(), {});
+            auto subProgramAttr = mlir::LLVM::DISubprogramAttr::get(module->getContext(), id, compileUnitAt, fileAttr, funcOp.getNameAttr(), funcOp.getNameAttr(), fileAttr, 0, 0, subprogramFlags, subroutineType, {}, {});
+            funcOp->setLoc(mlir::FusedLocWith<mlir::LLVM::DIScopeAttr>::get(funcOp->getLoc(), subProgramAttr, module->getContext()));
+         });
+      });
+   }
+#endif
+   // The device serialization below runs *after* the SubOp lowering, whose
+   // process-global naming counters are the reason MLIR multithreading is
+   // globally disabled in initializeContext(). Re-enable it just for this phase so
+   // GpuModuleToBinaryParallel can serialize modules concurrently (safe IR reads);
+   // restore the previous state on any exit.
+   auto* mlirCtx = moduleOp->getContext();
+   bool prevMultithreading = mlirCtx->isMultithreadingEnabled();
+   mlirCtx->enableMultithreading(true);
+   auto restoreMultithreading =
+      llvm::make_scope_exit([&] { mlirCtx->enableMultithreading(prevMultithreading); });
+
+   mlir::PassManager gpuPM(moduleOp->getContext());
+   gpuPM.enableVerifier(verify);
+   lingodb::execution::addLingoDBInstrumentation(gpuPM, serializationState);
+#ifdef LINGODB_GPU_CUDA
+   // Default: emit PTX (isa) and precompile it into the in-memory kernel cache at
+   // compile time (GpuPrecompilePtx pass below), so the runtime module load
+   // (mgpuModuleLoadJIT) is just a cache lookup. This attributes the PTX->SASS JIT
+   // to compilation and keeps execution timing clean. Set LINGODB_GPU_NO_KERNEL_CACHE=1
+   // to fall back to the fatbin/ptxas path.
+   bool kernelCache = !std::getenv("LINGODB_GPU_NO_KERNEL_CACHE");
+   bool emitPtx = kernelCache || std::getenv("LINGODB_GPU_EMIT_PTX");
+   std::string compilationTarget = emitPtx ? "isa" : "fatbin";
+   // The CUDA toolkit is found by the serializer itself (CUDA_ROOT / the ptxas on PATH).
+   std::string toolkitPath = "";
+#else
+   // toolkitPath points the ROCDL serializer at the ROCm device-lib bitcode
+   // (ocml/ockl) and ld.lld used to produce the AMDGPU code object.
+   std::string toolkitPath = std::getenv("ROCM_PATH") ? std::getenv("ROCM_PATH") : "/opt/rocm";
+   // "binary" emits a raw HSACO code object that hipModuleLoadData accepts;
+   // "isa" (env LINGODB_GPU_EMIT_PTX) emits AMDGPU assembly text for debugging.
+   std::string compilationTarget = std::getenv("LINGODB_GPU_EMIT_PTX") ? "isa" : "binary";
+   // NVVM additionally precompiles the emitted PTX into an in-memory kernel cache at
+   // compile time, so the runtime module load is a cache lookup instead of a driver
+   // PTX->SASS JIT. ROCDL already emits a fully compiled HSACO here -- hipModuleLoadData
+   // has nothing left to JIT -- so there is no counterpart pass on this target.
+#endif
+   //
+   // Serializing all gpu.modules in parallel (one module per thread) carries over to
+   // both targets: device codegen is CPU-bound and independent per module. Relies on
+   // the multithreading enabled just above.
+   if (std::getenv("LINGODB_GPU_NO_PARALLEL_SERIALIZE")) {
+      gpuPM.addPass(mlir::createGpuModuleToBinaryPass(mlir::GpuModuleToBinaryPassOptions{
+         .toolkitPath = toolkitPath,
+         .compilationTarget = compilationTarget,
+      }));
+   } else {
+      gpuPM.addPass(lingodb::execution::createGpuModuleToBinaryParallelPass(compilationTarget, toolkitPath));
+   }
+#ifdef LINGODB_GPU_CUDA
+   if (kernelCache) {
+      gpuPM.addPass(lingodb::execution::createGpuPrecompilePtxPass());
+   }
+#endif
+
+   gpuPM.addPass(mlir::createConvertControlFlowToLLVMPass());
+   gpuPM.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
+   gpuPM.addPass(mlir::createArithToLLVMConversionPass());
+   gpuPM.addPass(mlir::createReconcileUnrealizedCastsPass());
+   gpuPM.addPass(mlir::createConvertFuncToLLVMPass());
+   gpuPM.addPass(mlir::createReconcileUnrealizedCastsPass());
+   gpuPM.addPass(mlir::createCSEPass());
+   auto t_gpupm_0 = std::chrono::high_resolution_clock::now();
+   if (mlir::failed(gpuPM.run(moduleOp))) {
+      return false;
+   }
+   if (gpuTiming) {
+      auto ms = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::high_resolution_clock::now() - t_gpupm_0).count() / 1000.0;
+      llvm::errs() << "[gpu-timing] gpuPM (GpuModuleToBinary: AMDGPU opt+isel+regalloc + lld link): " << ms << " ms\n";
    }
    return true;
 }
 
+extern "C" void mgpu_sync_device_between_queries();
+#ifndef LINGODB_GPU_CUDA
+extern "C" void mgpuModuleCacheReset();
+#endif
 class GPULLVMBackend : public execution::ExecutionBackend {
    void execute(mlir::ModuleOp& moduleOp, runtime::ExecutionContext* executionContext) override {
       mlir::registerBuiltinDialectTranslation(*moduleOp->getContext());
@@ -718,7 +913,7 @@ class GPULLVMBackend : public execution::ExecutionBackend {
       llvm::InitializeNativeTarget();
       llvm::InitializeNativeTargetAsmPrinter();
       auto startLowerToLLVM = std::chrono::high_resolution_clock::now();
-      if (!lowerToLLVMWithGPU(moduleOp, verify)) {
+      if (!lowerToLLVMWithGPU(moduleOp, verify, getSerializationState())) {
          error.emit() << "Could not lower module to llvm dialect";
          return;
       }
@@ -728,6 +923,31 @@ class GPULLVMBackend : public execution::ExecutionBackend {
       auto convertFn = [&](mlir::Operation* module, llvm::LLVMContext& context) -> std::unique_ptr<llvm::Module> {
          auto startTranslationToLLVMIR = std::chrono::high_resolution_clock::now();
          auto res = translateModuleToLLVMIR(module, context, "LLVMDialectModule", false);
+         // Emit __lingodb_gpu_preload(): one mgpuModuleLoad call per distinct code-object blob the
+         // query launches. Invoked before the timed execution (see GPULLVMBackend::execute) so the
+         // ~16ms-per-module hipModuleLoadData runs off the kernel critical path; the in-execution
+         // launch sites then hit the wrapper's module cache. No-op for host-only modules (which have
+         // no mgpuModuleLoad calls, so the function is not generated).
+         if (res) {
+            if (auto* loadFn = res->getFunction("mgpuModuleLoad")) {
+               llvm::SmallVector<std::pair<llvm::Value*, llvm::Value*>, 8> blobs;
+               llvm::SmallPtrSet<llvm::Value*, 8> seen;
+               for (auto* user : loadFn->users()) {
+                  if (auto* call = llvm::dyn_cast<llvm::CallInst>(user)) {
+                     if (call->arg_size() >= 2 && seen.insert(call->getArgOperand(0)).second) {
+                        blobs.push_back({call->getArgOperand(0), call->getArgOperand(1)});
+                     }
+                  }
+               }
+               if (!blobs.empty()) {
+                  auto* fnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
+                  auto* preFn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage, "__lingodb_gpu_preload", res.get());
+                  llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", preFn));
+                  for (auto& [blob, size] : blobs) b.CreateCall(loadFn->getFunctionType(), loadFn, {blob, size});
+                  b.CreateRetVoid();
+               }
+            }
+         }
          auto endTranslationToLLVMIR = std::chrono::high_resolution_clock::now();
          translateToLLVMIRTime = std::chrono::duration_cast<std::chrono::microseconds>(endTranslationToLLVMIR - startTranslationToLLVMIR).count() / 1000.0;
          return res;
@@ -743,7 +963,7 @@ class GPULLVMBackend : public execution::ExecutionBackend {
       };
       auto startJIT = std::chrono::high_resolution_clock::now();
       // Libraries that we'll pass to the LLVMBackend for loading.
-      llvm::SmallVector<llvm::StringRef, 4> requiredLibs = {CUDA_RUNTIME_LIB};
+      llvm::SmallVector<llvm::StringRef, 4> requiredLibs = {};
 
       auto tmBuilderOrError = llvm::orc::JITTargetMachineBuilder::detectHost();
       if (!tmBuilderOrError) {
@@ -773,21 +993,36 @@ class GPULLVMBackend : public execution::ExecutionBackend {
       auto totalJITTime = std::chrono::duration_cast<std::chrono::microseconds>(endJIT - startJIT).count() / 1000.0;
       totalJITTime -= translateToLLVMIRTime;
       totalJITTime -= llvmPassesTime;
-
-      std::vector<double> measuredTimes;
-      for (size_t i = 0; i < numRepetitions; i++) {
-         auto executionStart = std::chrono::high_resolution_clock::now();
-         utility::Tracer::Trace trace(execution);
-         mainFunc();
-         trace.stop();
-         auto executionEnd = std::chrono::high_resolution_clock::now();
-         executionContext->reset();
-         measuredTimes.push_back(std::chrono::duration_cast<std::chrono::microseconds>(executionEnd - executionStart).count() / 1000.0);
+      // Barrier against the previous query's in-flight async GPU work/frees before this query's
+      // kernels launch (see mgpu_sync_device_between_queries). Outside the timed region below.
+      mgpu_sync_device_between_queries();
+      // Preload (load + cache) every code object this query launches BEFORE the timed region, so the
+      // fixed ~16ms-per-module hipModuleLoadData does not land on the kernel critical path / inside
+      // the reported execution and kernel times. The in-execution launches then hit the wrapper's
+      // module cache (mgpuModuleLoad). mgpuModuleCacheReset releases the previous query's modules.
+      //
+      // CUDA has no counterpart: its wrapper caches by PTX *text* (populated at compile time by
+      // GpuPrecompilePtx) and that cache is deliberately persistent across queries -- resetting it
+      // would throw away exactly the work the kernel cache exists to reuse.
+#ifndef LINGODB_GPU_CUDA
+      mgpuModuleCacheReset();
+#endif
+      if (auto preloadSym = engine->lookup("__lingodb_gpu_preload")) {
+         auto preloadStart = std::chrono::high_resolution_clock::now();
+         reinterpret_cast<void (*)()>(preloadSym.get())();
+         timing["gpuModulePreload"] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::high_resolution_clock::now() - preloadStart).count() / 1000.0;
+      } else {
+         llvm::consumeError(preloadSym.takeError()); // no GPU code objects in this query -> nothing to preload
       }
+      auto executionStart = std::chrono::high_resolution_clock::now();
+      utility::Tracer::Trace trace(execution);
+      mainFunc();
+      trace.stop();
+      auto executionEnd = std::chrono::high_resolution_clock::now();
       timing["toLLVMIR"] = translateToLLVMIRTime;
       timing["llvmOptimize"] = llvmPassesTime;
       timing["llvmCodeGen"] = totalJITTime;
-      timing["executionTime"] = (measuredTimes.size() > 1 ? *std::min_element(measuredTimes.begin() + 1, measuredTimes.end()) : measuredTimes[0]);
+      timing["executionTime"] = std::chrono::duration_cast<std::chrono::microseconds>(executionEnd - executionStart).count() / 1000.0;
    }
 };
 #endif
@@ -1098,10 +1333,13 @@ std::unique_ptr<execution::ExecutionBackend> execution::createLLVMProfilingBacke
    return std::make_unique<CPULLVMProfilingBackend>();
 }
 
-std::unique_ptr<execution::ExecutionBackend> execution::createGPULLVMBackend() {
-#if GPU_ENABLED == 1
+#if CUDA_GPU_ENABLED == 1
+// The CUDA/HIP GPU backend: NVVM / ROCDL device code through the LLVM JIT.
+std::unique_ptr<execution::ExecutionBackend> execution::createGPUBackend() {
    return std::make_unique<GPULLVMBackend>();
-#else
-   return {};
-#endif
 }
+#elif GPU_ENABLED != 1
+std::unique_ptr<execution::ExecutionBackend> execution::createGPUBackend() {
+   return {};
+}
+#endif

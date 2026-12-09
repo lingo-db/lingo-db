@@ -1144,6 +1144,11 @@ void mapResults(mlir::IRMapping& mapping, mlir::Operation* from, mlir::Operation
    for (auto i = 0ul; i < from->getNumResults(); i++) {
       mapping.map(from->getResult(i), to->getResult(i));
    }
+   for (auto attr : from->getDiscardableAttrs()) {
+      if (!to->hasAttr(attr.getName())) {
+         to->setDiscardableAttr(attr.getName(), attr.getValue());
+      }
+   }
 }
 } // namespace
 mlir::Operation* subop::LockOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, subop::ColumnMapping& columnMapping) {
@@ -1214,6 +1219,27 @@ llvm::SmallVector<subop::Member> subop::CreateArrayOp::getReadMembers() {
 llvm::SmallVector<subop::Member> subop::CreateArrayOp::getWrittenMembers() {
    return getRes().getType().getMembers().getMembers();
 }
+
+// The source is either a PreAggrHtFragment or a KernelLocal array wrapping one (GPU direct merge).
+namespace {
+subop::StateMembersAttr mergeOneToOneSourceMembers(mlir::Type t) {
+   if (auto kl = mlir::dyn_cast<subop::KernelLocalType>(t)) t = kl.getWrapped();
+   return mlir::cast<subop::PreAggrHtFragmentType>(t).getMembers();
+}
+} // namespace
+llvm::SmallVector<subop::Member> subop::MergeOneToOneOp::getReadMembers() {
+   return mergeOneToOneSourceMembers(getSourceState().getType()).getMembers();
+}
+llvm::SmallVector<subop::Member> subop::MergeOneToOneOp::getWrittenMembers() {
+   return mergeOneToOneSourceMembers(getSourceState().getType()).getMembers();
+}
+llvm::SmallVector<subop::Member> subop::MergeIntoOp::getReadMembers() {
+   return getKernelLocal().getType().getWrapped().getMembers().getMembers();
+}
+llvm::SmallVector<subop::Member> subop::MergeIntoOp::getWrittenMembers() {
+   return getKernelLocal().getType().getWrapped().getMembers().getMembers();
+}
+
 llvm::SmallVector<subop::Member> subop::CreateSortedViewOp::getWrittenMembers() {
    return mlir::cast<subop::BufferType>(getToSort().getType()).getMembers().getMembers();
 }
@@ -1221,6 +1247,12 @@ llvm::SmallVector<subop::Member> subop::CreateHashIndexedView::getWrittenMembers
    return llvm::SmallVector<Member>{getLinkMember().getMember(), getHashMember().getMember()}; //todo: hack
 }
 llvm::SmallVector<subop::Member> subop::CreateHashIndexedView::getReadMembers() {
+   return llvm::SmallVector<Member>{getHashMember().getMember()};
+}
+llvm::SmallVector<subop::Member> subop::CreateOAMultiMap::getWrittenMembers() {
+   return llvm::SmallVector<Member>{getHashMember().getMember()}; //todo: hack
+}
+llvm::SmallVector<subop::Member> subop::CreateOAMultiMap::getReadMembers() {
    return llvm::SmallVector<Member>{getHashMember().getMember()};
 }
 llvm::SmallVector<subop::Member> subop::MergeOp::getReadMembers() {
@@ -1315,7 +1347,11 @@ mlir::Operation* subop::ScatterOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IR
    return newOp;
 }
 llvm::SmallVector<subop::Member> subop::LookupOrInsertOp::getWrittenMembers() {
-   return mlir::cast<subop::State>(getState().getType()).getMembers().getMembers();
+   auto stateTy = getState().getType();
+   if (mlir::isa<subop::KernelLocalType>(stateTy)) {
+      stateTy = mlir::cast<subop::KernelLocalType>(stateTy).getWrapped();
+   }
+   return mlir::cast<subop::State>(stateTy).getMembers().getMembers();
 }
 mlir::Operation* subop::LookupOrInsertOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, subop::ColumnMapping& columnMapping) {
    auto newOp = builder.create<LookupOrInsertOp>(this->getLoc(), mapping.lookupOrDefault(getStream()), mapping.lookupOrDefault(getState()), columnMapping.remap(getKeys()), columnMapping.clone(getRef()));
@@ -1378,6 +1414,11 @@ mlir::Operation* subop::FilterOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRM
    mapResults(mapping, this->getOperation(), newOp.getOperation());
    return newOp;
 }
+mlir::Operation* subop::FilterEmptyListOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, subop::ColumnMapping& columnMapping) {
+   auto newOp = builder.create<FilterEmptyListOp>(this->getLoc(), mapping.lookupOrDefault(getStream()), mapping.lookupOrDefault(getState()), columnMapping.remap(getKeys()));
+   mapResults(mapping, this->getOperation(), newOp.getOperation());
+   return newOp;
+}
 mlir::LogicalResult subop::MaterializeOp::foldColumns(subop::ColumnMapping& columnInfo) {
    setMappingAttr(columnInfo.remap(getMapping()));
    return mlir::success();
@@ -1423,6 +1464,9 @@ void subop::ScanListOp::replaceColumns(subop::SubOpStateUsageTransformer& transf
 }
 mlir::Operation* subop::ScanListOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, subop::ColumnMapping& columnMapping) {
    auto newOp = builder.create<ScanListOp>(this->getLoc(), mapping.lookupOrDefault(getList()), columnMapping.clone(getElem()));
+   // Preserve the GPU buffering gate (set in RelAlgToSubOp): it marks scan_lists
+   // whose probe yields <=1 match, the only ones PullGatherUpPass may buffer.
+   if ((*this)->hasAttr("single_match")) newOp->setAttr("single_match", builder.getUnitAttr());
    mapResults(mapping, this->getOperation(), newOp.getOperation());
 
    return newOp;
@@ -1544,6 +1588,34 @@ void subop::MaterializeOp::updateStateType(subop::SubOpStateUsageTransformer& tr
       setMappingAttr(transformer.updateMapping(getMapping()));
    }
 }
+void subop::MergeIntoOp::replaceColumns(subop::SubOpStateUsageTransformer& transformer, tuples::Column* oldColumn, tuples::Column* newColumn) {
+   assert(false && "should not happen");
+}
+
+void subop::MergeIntoOp::updateStateType(subop::SubOpStateUsageTransformer& transformer, mlir::Value state, mlir::Type newType) {
+   mlir::Value val = getKernelLocal();
+   mlir::Value res = getGlobalState();
+   if (res == state) {
+      res.setType(newType);
+   } else {
+      val.setType(newType);
+   }
+}
+
+void subop::StateContextSwitchOp::replaceColumns(subop::SubOpStateUsageTransformer& transformer, tuples::Column* oldColumn, tuples::Column* newColumn) {
+   assert(false && "should not happen");
+}
+
+void subop::StateContextSwitchOp::updateStateType(subop::SubOpStateUsageTransformer& transformer, mlir::Value state, mlir::Type newType) {
+   auto val = getInput();
+   auto res = getOutput();
+   assert(val == state);
+   val.setType(newType);
+   for (auto& use : res.getUses()) {
+      mlir::cast<subop::StateUsingSubOperator>(use.getOwner()).updateStateType(transformer, res, newType);
+   }
+   res.setType(newType);
+}
 
 void subop::ExecutionStepOp::replaceColumns(subop::SubOpStateUsageTransformer& transformer, tuples::Column* oldColumn, tuples::Column* newColumn) {
    assert(false && "should not happen");
@@ -1553,7 +1625,15 @@ void subop::ExecutionStepOp::updateStateType(subop::SubOpStateUsageTransformer& 
    for (auto [i, a, isThreadLocal] : llvm::zip(getInputs(), getSubOps().getArguments(), getIsThreadLocal())) {
       if (i == state) {
          if (mlir::cast<mlir::BoolAttr>(isThreadLocal).getValue()) {
-            auto localType = mlir::cast<subop::ThreadLocalType>(newType).getWrapped();
+            // The flag marks an operand to be localized per worker. On CPU the
+            // wrapper is ThreadLocalType, on GPU it is KernelLocalType; in both
+            // cases the step body sees the unwrapped state type.
+            mlir::Type localType = newType;
+            if (auto tl = mlir::dyn_cast<subop::ThreadLocalType>(newType)) {
+               localType = tl.getWrapped();
+            } else if (auto kl = mlir::dyn_cast<subop::KernelLocalType>(newType)) {
+               localType = kl.getWrapped();
+            }
             transformer.updateValue(a, localType);
             a.setType(localType);
          } else {
@@ -1599,6 +1679,11 @@ mlir::Operation* subop::RenamingOp::cloneSubOp(mlir::OpBuilder& builder, mlir::I
    auto newOp = builder.create<RenamingOp>(this->getLoc(), mapping.lookupOrDefault(getStream()), columnMapping.clone(getColumns()));
    mapResults(mapping, this->getOperation(), newOp.getOperation());
 
+   return newOp;
+}
+mlir::Operation* subop::BufferingOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, subop::ColumnMapping& columnMapping) {
+   auto newOp = builder.create<RenamingOp>(this->getLoc(), mapping.lookupOrDefault(getStream()), columnMapping.remap(getColumns()));
+   mapResults(mapping, this->getOperation(), newOp.getOperation());
    return newOp;
 }
 mlir::Operation* subop::EntriesBetweenOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, subop::ColumnMapping& columnMapping) {

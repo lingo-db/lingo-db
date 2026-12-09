@@ -12,6 +12,7 @@ add_mlir_dialect_library(MLIRSubOperator
         Transforms/ColumnUsageAnalysis.cpp
         Transforms/ColumnCreationAnalysis.cpp
         Transforms/PullGatherUpPass.cpp
+        Transforms/InsertGPUWarpBuffersPass.cpp
         Transforms/NormalizeSubOpPass.cpp
         Transforms/ParallelizePass.cpp
         Transforms/SpecializeParallelPass.cpp
@@ -22,6 +23,12 @@ add_mlir_dialect_library(MLIRSubOperator
         Transforms/PrepareForLowering.cpp
         Transforms/MemoryMgmtPass.cpp
         Transforms/CommonPipelineElimination.cpp
+        #GPU Passes:
+        Transforms/ParallelizeGPUPass.cpp
+        Transforms/SpecializeGPUPass.cpp
+        Transforms/SplitToDevicesPass.cpp
+        Transforms/TagHeapOpsPass.cpp
+
         ADDITIONAL_HEADER_DIRS
         ../../../../include/lingodb/compiler/Dialect/SubOperator
 
@@ -35,3 +42,5 @@ add_mlir_dialect_library(MLIRSubOperator
         MLIRPyInterp
         runtime_funcs_ptr
 )
+
+lingodb_apply_gpu_defs(MLIRSubOperator PRIVATE)

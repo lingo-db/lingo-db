@@ -1,5 +1,8 @@
 #ifndef LINGODB_RUNTIME_EXECUTIONCONTEXT_H
 #define LINGODB_RUNTIME_EXECUTIONCONTEXT_H
+
+#include "lingodb/runtime/GPU/DeviceMemoryManager.h"
+
 #include <functional>
 #include <memory>
 #include <optional>
@@ -107,6 +110,9 @@ class ExecutionContext {
    static void setResult(uint32_t id, uint8_t* ptr);
    static uint8_t* allocStateRaw(size_t size);
    static void clearResult(uint32_t id);
+   DeviceMemoryManager& getGPUMemManager() {
+      return session.getGPUMemManager();
+   }
    static void setTupleCount(uint32_t id, int64_t tupleCount);
    void registerState(const State& s) {
       perWorkerStates[lingodb::scheduler::currentWorkerId()].push_back(s);

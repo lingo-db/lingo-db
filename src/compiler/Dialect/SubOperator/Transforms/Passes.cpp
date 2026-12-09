@@ -9,6 +9,9 @@ void subop::registerSubOpTransformations() {
       return subop::createPullGatherUpPass();
    });
    ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
+      return subop::createInsertGPUWarpBuffersPass();
+   });
+   ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
       return subop::createReuseLocalPass();
    });
    ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
@@ -31,6 +34,15 @@ void subop::registerSubOpTransformations() {
    });
    ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
       return subop::createOrganizeExecutionStepsPass();
+   });
+   ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
+      return subop::createSpecializeGPUPass();
+   });
+   ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
+      return subop::createTagHeapOpsPass();
+   });
+   ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
+      return subop::createParallelizeGPUPass();
    });
    ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
       return subop::createCommonPiplineEliminationPass();

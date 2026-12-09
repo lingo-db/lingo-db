@@ -5,7 +5,10 @@
 #include "lingodb/compiler/Dialect/DB/IR/DBTypes.h"
 #include "lingodb/compiler/Dialect/SubOperator/SubOperatorInterfaces.h"
 #include "lingodb/compiler/Dialect/SubOperator/SubOperatorOpsAttributes.h"
+#ifndef LINGODB_SUBOP_ENUMS_INCLUDED
+#define LINGODB_SUBOP_ENUMS_INCLUDED
 #include "lingodb/compiler/Dialect/SubOperator/SubOperatorOpsEnums.h.inc"
+#endif
 #include "lingodb/compiler/Dialect/SubOperator/SubOperatorOpsTypes.h"
 #include "lingodb/compiler/Dialect/TupleStream/Column.h"
 #include "lingodb/compiler/Dialect/TupleStream/TupleStreamOpsAttributes.h"

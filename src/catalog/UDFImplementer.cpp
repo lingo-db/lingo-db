@@ -1,3 +1,5 @@
+#ifndef MLIR_DISABLED
+
 #include "lingodb/compiler/frontend/UDFImplementer.h"
 
 #include "lingodb/catalog/FunctionCatalogEntry.h"
@@ -256,3 +258,4 @@ std::shared_ptr<catalog::MLIRUDFImplementor> createPythonUDFImplementer(std::str
 }
 
 } // namespace lingodb::compiler::frontend
+#endif

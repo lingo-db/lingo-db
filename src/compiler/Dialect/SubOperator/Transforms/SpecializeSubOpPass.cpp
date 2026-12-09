@@ -33,6 +33,135 @@ static std::pair<tuples::ColumnDefAttr, tuples::ColumnRefAttr> createColumn(mlir
 mlir::Value hashKeys(std::vector<mlir::Value> keys, mlir::OpBuilder& rewriter, mlir::Location loc) {
    return rewriter.create<db::Hash>(loc, keys);
 }
+class MultiMapOAMultiMap : public mlir::RewritePattern {
+   const subop::ColumnUsageAnalysis& analysis;
+
+   public:
+   MultiMapOAMultiMap(mlir::MLIRContext* context, subop::ColumnUsageAnalysis& analysis)
+      : RewritePattern(subop::GenericCreateOp::getOperationName(), 2, context), analysis(analysis) {}
+   mlir::LogicalResult matchAndRewrite(mlir::Operation* op, mlir::PatternRewriter& rewriter) const override {
+      auto& memberManager = getContext()->getLoadedDialect<subop::SubOperatorDialect>()->getMemberManager();
+
+      auto createOp = mlir::cast<subop::GenericCreateOp>(op);
+      auto state = createOp.getRes();
+      auto multiMapType = mlir::dyn_cast_or_null<subop::MultiMapType>(state.getType());
+      if (!multiMapType) {
+         return mlir::failure();
+      }
+      auto keyMembers = multiMapType.getKeyMembers().getMembers();
+      auto valueMembers = multiMapType.getValueMembers().getMembers();
+      auto oaType = subop::OAMultiMapType::get(op->getContext(), subop::StateMembersAttr::get(getContext(), keyMembers), subop::StateMembersAttr::get(getContext(), valueMembers));
+
+      std::vector<subop::LookupOp> lookupOps;
+      std::vector<mlir::Operation*> otherUses;
+      subop::InsertOp insertOp;
+      for (auto* u : state.getUsers()) {
+         if (auto mOp = mlir::dyn_cast_or_null<subop::InsertOp>(u)) {
+            if (insertOp) {
+               return mlir::failure();
+            } else {
+               insertOp = mOp;
+            }
+         } else if (auto lookupOp = mlir::dyn_cast_or_null<subop::LookupOp>(u)) {
+            lookupOps.push_back(lookupOp);
+         } else {
+            otherUses.push_back(u);
+         }
+      }
+      // Note: this pattern is only registered for GPU builds (see the
+      // ENABLE_GPU_BACKEND-gated insert in SpecializeSubOpPass), so the open-
+      // addressing multimap is exclusively the join structure used by the GPU
+      // backend. The CPU always uses MultiMapAsHashIndexedView. We therefore
+      // do not need to bail on multimaps that also have non-insert/non-lookup
+      // uses (e.g. a subop.scan to drive the full/right outer-join unmatched
+      // path): on the GPU those queries are out of scope for now, and on the
+      // CPU they go through HashIndexedView regardless.
+      auto hashType = rewriter.getIndexType();
+
+      auto hashMember = memberManager.createMember("hash", hashType);
+      auto [hashDef, hashRef] = createColumn(rewriter.getIndexType(), "hj", "hash");
+
+      llvm::SmallVector<subop::Member> bufferMembers{
+         hashMember};
+      bufferMembers.insert(bufferMembers.end(), keyMembers.begin(), keyMembers.end());
+      bufferMembers.insert(bufferMembers.end(), valueMembers.begin(), valueMembers.end());
+
+      auto bufferType = subop::BufferType::get(rewriter.getContext(), subop::StateMembersAttr::get(getContext(), bufferMembers));
+      mlir::Value buffer;
+      {
+         mlir::OpBuilder::InsertionGuard guard(rewriter);
+         rewriter.setInsertionPoint(createOp);
+         buffer = rewriter.create<subop::GenericCreateOp>(createOp.getLoc(), bufferType);
+      }
+      mlir::Value oaMap;
+
+      subop::MapCreationHelper buildHashHelper(rewriter.getContext());
+      buildHashHelper.buildBlock(rewriter, [&](mlir::PatternRewriter& rewriter) {
+         std::vector<mlir::Value> values;
+         for (auto keyMember : keyMembers) {
+            auto keyColumnAttr = insertOp.getMapping().getColumnRef(keyMember);
+            values.push_back(buildHashHelper.access(keyColumnAttr, insertOp.getLoc()));
+         }
+         mlir::Value hashed = hashKeys(values, rewriter, insertOp.getLoc());
+         rewriter.create<tuples::ReturnOp>(insertOp.getLoc(), mlir::ValueRange{hashed});
+      });
+
+      {
+         mlir::OpBuilder::InsertionGuard guard(rewriter);
+         rewriter.setInsertionPoint(insertOp);
+         auto mapOp = rewriter.create<subop::MapOp>(insertOp.getLoc(), insertOp.getStream(), rewriter.getArrayAttr({hashDef}), buildHashHelper.getColRefs());
+         mapOp.getFn().push_back(buildHashHelper.getMapBlock());
+         llvm::SmallVector<subop::RefMappingPairT> newMapping;
+         auto insertMapping = insertOp.getMapping().getMapping();
+         newMapping.insert(newMapping.end(), insertMapping.begin(), insertMapping.end());
+         newMapping.push_back({hashMember, hashRef});
+         rewriter.create<subop::MaterializeOp>(insertOp.getLoc(), mapOp.getResult(), buffer, subop::ColumnRefMemberMappingAttr::get(rewriter.getContext(), newMapping));
+         oaMap = rewriter.create<subop::CreateOAMultiMap>(insertOp.getLoc(), oaType, buffer, subop::MemberAttr::get(rewriter.getContext(), hashMember));
+         // (1) scoped bloom: if any probe of this map is selective (-> a filter_empty_list will be
+         // inserted, which needs the bloom), stamp force_bloom so the build enables it for THIS map only.
+         // Same toggle as the pass insertion (default ON; LINGODB_OA_FILTER_EMPTY=0 disables).
+         if (const char* feEnv = getenv("LINGODB_OA_FILTER_EMPTY"); !(feEnv && feEnv[0] == '0'))
+            for (auto l : lookupOps)
+               if (l->hasAttr("subop_selective_probe")) {
+                  oaMap.getDefiningOp()->setAttr("force_bloom", rewriter.getUnitAttr());
+                  break;
+               }
+      }
+      auto entryRefType = subop::LookupEntryRefType::get(rewriter.getContext(), mlir::cast<subop::LookupAbleState>(oaType));
+      auto entryRefListType = subop::ListType::get(rewriter.getContext(), entryRefType);
+      subop::SubOpStateUsageTransformer transformer(analysis, getContext(), [&](mlir::Operation* op, mlir::Type type) -> mlir::Type {
+         return llvm::TypeSwitch<mlir::Operation*, mlir::Type>(op)
+            .Case([&](subop::ScanListOp scanListOp) {
+               return entryRefType;
+            })
+            .Default([&](mlir::Operation* op) {
+               assert(false && "not supported yet");
+               return mlir::Type();
+            });
+
+         //
+      });
+      for (auto lookupOp : lookupOps) {
+         mlir::OpBuilder::InsertionGuard guard(rewriter);
+         rewriter.setInsertionPoint(lookupOp);
+         auto [listDef, listRef] = createColumn(entryRefListType, "lookup", "list");
+         auto lookupRef = lookupOp.getRef();
+         lookupOp.getStateMutable().set(oaMap);
+         lookupOp.setRefAttr(listDef);
+
+         transformer.replaceColumn(&lookupRef.getColumn(), &listDef.getColumn());
+      }
+      rewriter.eraseOp(insertOp);
+      // Any remaining use of the multimap state is a subop.scan reading entries back -- the
+      // mark/semi/anti-join marker read-back. The OA build COPIES buffer entries into its table, so a
+      // marker scattered through a lookup ref lands in the table slot, NOT the buffer. Point the scan
+      // at the oaMap (its entries carry the scatter) rather than the buffer (stale). The OA scan
+      // lowering iterates the table slots. Normal joins have no such use, so this is a no-op for them.
+      transformer.updateValue(state, oaType);
+      rewriter.replaceOp(createOp, oaMap);
+      return mlir::success();
+   }
+};
 class MultiMapAsHashIndexedView : public mlir::RewritePattern {
    const subop::ColumnUsageAnalysis& analysis;
 
@@ -300,12 +429,13 @@ class MultiMapAsHashMultiMap : public mlir::RewritePattern {
 };
 class SpecializeSubOpPass : public mlir::PassWrapper<SpecializeSubOpPass, mlir::OperationPass<mlir::ModuleOp>> {
    bool withOptimizations;
+   bool withGPU;
 
    public:
    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SpecializeSubOpPass)
    virtual llvm::StringRef getArgument() const override { return "subop-specialize"; }
 
-   SpecializeSubOpPass(bool withOptimizations) : withOptimizations(withOptimizations) {}
+   SpecializeSubOpPass(bool withOptimizations, bool withGPU) : withOptimizations(withOptimizations), withGPU(withGPU) {}
    void getDependentDialects(mlir::DialectRegistry& registry) const override {
       registry.insert<util::UtilDialect, db::DBDialect>();
    }
@@ -315,6 +445,16 @@ class SpecializeSubOpPass : public mlir::PassWrapper<SpecializeSubOpPass, mlir::
 
       mlir::RewritePatternSet patterns(&getContext());
       if (withOptimizations) {
+         // The open-addressing multimap is the join structure used by the GPU
+         // backend. On the CPU it is not used: its fixed-size overflow region
+         // makes build() fail ("table too small") for larger / skewed join
+         // inputs, and the CPU has the robust MultiMapAsHashIndexedView. Keep
+         // MultiMapOAMultiMap to queries lowered for the GPU; it has higher benefit so it is
+         // preferred when it applies and bails to MultiMapAsHashIndexedView
+         // for multimaps it cannot handle (see its matchAndRewrite).
+         if (withGPU) {
+            patterns.insert<MultiMapOAMultiMap>(&getContext(), columnUsageAnalysis);
+         }
          patterns.insert<MultiMapAsHashIndexedView>(&getContext(), columnUsageAnalysis);
       }
       patterns.insert<MapAsHashMap>(&getContext(), columnUsageAnalysis);
@@ -328,4 +468,4 @@ class SpecializeSubOpPass : public mlir::PassWrapper<SpecializeSubOpPass, mlir::
 } // end anonymous namespace
 
 std::unique_ptr<mlir::Pass>
-subop::createSpecializeSubOpPass(bool withOptimizations) { return std::make_unique<SpecializeSubOpPass>(withOptimizations); }
+subop::createSpecializeSubOpPass(bool withOptimizations, bool withGPU) { return std::make_unique<SpecializeSubOpPass>(withOptimizations, withGPU); }

@@ -14,6 +14,7 @@
 #include "lingodb/execution/BaselineBackend.h"
 #include "lingodb/execution/CBackend.h"
 #include "lingodb/execution/LLVMBackends.h"
+#include "lingodb/runtime/DataSourceIteration.h"
 #include "lingodb/runtime/ExternalDataSourceProperty.h"
 #include "lingodb/runtime/storage/TableStorage.h"
 #include "lingodb/scheduler/Tasks.h"
@@ -22,6 +23,8 @@
 
 #include "mlir/InitAllPasses.h"
 #include "mlir/Pass/PassManager.h"
+
+#include "llvm/ADT/ScopeExit.h"
 
 #include <chrono>
 #include <sstream>
@@ -42,6 +45,12 @@ utility::Tracer::Event loadIndicesEvent("Compilation", "Lower DB");
 namespace lingodb::execution {
 using namespace lingodb::compiler::dialect;
 class DefaultQueryOptimizer : public QueryOptimizer {
+   relalg::PlannerOptions plannerOptions;
+
+   public:
+   explicit DefaultQueryOptimizer(const relalg::PlannerOptions& plannerOptions) : plannerOptions(plannerOptions) {}
+
+   private:
    void optimize(mlir::ModuleOp& moduleOp) override {
       auto start = std::chrono::high_resolution_clock::now();
       utility::Tracer::Trace trace(queryOptimizationEvent);
@@ -50,7 +59,7 @@ class DefaultQueryOptimizer : public QueryOptimizer {
       addLingoDBInstrumentation(pm, getSerializationState());
       //pm.addPass(mlir::createInlinerPass());
       //pm.addPass(mlir::createSymbolDCEPass());
-      relalg::createQueryOptPipeline(pm, catalog);
+      relalg::createQueryOptPipeline(pm, catalog, plannerOptions);
       if (mlir::failed(pm.run(moduleOp))) {
          error.emit() << " Query Optimization failed";
       }
@@ -59,6 +68,12 @@ class DefaultQueryOptimizer : public QueryOptimizer {
    }
 };
 class RelAlgLoweringStep : public LoweringStep {
+   relalg::PlannerOptions plannerOptions;
+
+   public:
+   explicit RelAlgLoweringStep(const relalg::PlannerOptions& plannerOptions) : plannerOptions(plannerOptions) {}
+
+   private:
    std::string getShortName() const override {
       return "subop";
    }
@@ -69,7 +84,7 @@ class RelAlgLoweringStep : public LoweringStep {
       mlir::PassManager lowerRelAlgPm(moduleOp->getContext());
       lowerRelAlgPm.enableVerifier(verify);
       addLingoDBInstrumentation(lowerRelAlgPm, getSerializationState());
-      relalg::createLowerRelAlgToSubOpPipeline(lowerRelAlgPm);
+      relalg::createLowerRelAlgToSubOpPipeline(lowerRelAlgPm, plannerOptions);
       if (mlir::failed(lowerRelAlgPm.run(moduleOp))) {
          error.emit() << "Lowering of RelAlg to Sub-Operators failed";
          return;
@@ -103,6 +118,12 @@ class RelAlgLoweringStep : public LoweringStep {
    }
 };
 class SubOpLoweringStep : public LoweringStep {
+   bool withGPU;
+
+   public:
+   SubOpLoweringStep(bool withGPU) : withGPU(withGPU) {}
+
+   protected:
    std::string getShortName() const override {
       return "hl-imperative";
    }
@@ -120,19 +141,31 @@ class SubOpLoweringStep : public LoweringStep {
       while (std::getline(configList, optPass, ',')) {
          enabledPasses.insert(optPass);
       }
+      if (withGPU) {
+         optSubOpPm.addPass(subop::createTagHeapOpsPass());
+      }
       optSubOpPm.addPass(subop::createFoldColumnsPass());
       optSubOpPm.addPass(subop::createCommonPiplineEliminationPass());
       if (enabledPasses.contains("ReuseLocal"))
          optSubOpPm.addPass(subop::createReuseLocalPass());
-      optSubOpPm.addPass(subop::createSpecializeSubOpPass(enabledPasses.contains("Specialize")));
+      optSubOpPm.addPass(subop::createSpecializeSubOpPass(enabledPasses.contains("Specialize"), withGPU));
       optSubOpPm.addPass(subop::createNormalizeSubOpPass());
-      if (enabledPasses.contains("PullGatherUp"))
+      if (enabledPasses.contains("PullGatherUp")) {
          optSubOpPm.addPass(subop::createPullGatherUpPass());
+         if (withGPU) {
+            optSubOpPm.addPass(subop::createInsertGPUWarpBuffersPass());
+         }
+      }
       optSubOpPm.addPass(subop::createOrganizeExecutionStepsPass());
       optSubOpPm.addPass(subop::createInlineNestedMapPass());
       if (!moduleOp->hasAttr("subop.sequential")) {
          optSubOpPm.addNestedPass<mlir::func::FuncOp>(subop::createParallelizePass());
          optSubOpPm.addPass(subop::createSpecializeParallelPass());
+      }
+      if (withGPU) {
+         optSubOpPm.addPass(subop::createSplitToDevicesPass());
+         optSubOpPm.addNestedPass<mlir::func::FuncOp>(subop::createParallelizeGPUPass());
+         optSubOpPm.addPass(subop::createSpecializeGPUPass());
       }
       optSubOpPm.addPass(subop::createPrepareLoweringPass());
 #if ENABLE_REFCOUNT == 1
@@ -150,6 +183,7 @@ class SubOpLoweringStep : public LoweringStep {
       addLingoDBInstrumentation(lowerSubOpPm, getSerializationState());
 
       subop::setCompressionEnabled(enabledPasses.contains("Compression"));
+      subop::setGPUEntryLocks(withGPU);
       lowerSubOpPm.addPass(subop::createLowerSubOpPass());
       if (cleanupAfterSubOp.getValue()) {
          lowerSubOpPm.addPass(lingodb::compiler::createCanonicalizerPass());
@@ -161,6 +195,29 @@ class SubOpLoweringStep : public LoweringStep {
       }
       auto endLowerSubOp = std::chrono::high_resolution_clock::now();
       timing["lowerSubOp"] = std::chrono::duration_cast<std::chrono::microseconds>(endLowerSubOp - startLowerSubOp).count() / 1000.0;
+#if GPU_ENABLED == 1
+      // The scanned tables go to the device here, during compilation, as on amd-gpu-tpcds, for every
+      // GPU backend: uploaded right before the execution, the first scan kernel of a query runs ~10us
+      // slower (measured on NVIDIA). Columns that earlier queries left on the device may be evicted to
+      // make room; this query's are pinned.
+      if (auto* executionContext = runtime::getCurrentExecutionContext(); withGPU && executionContext) {
+         auto uploadStart = std::chrono::high_resolution_clock::now();
+         auto& gpuManager = executionContext->getGPUMemManager();
+         gpuManager.beginQuery();
+         try {
+            if (auto scans = moduleOp->getAttrOfType<mlir::ArrayAttr>(subop::gpuTableScansAttrName)) {
+               for (auto scan : scans.getAsRange<mlir::ArrayAttr>()) {
+                  runtime::DataSource::preloadForGPUScan(*executionContext, mlir::cast<mlir::StringAttr>(scan[0]).getValue().str(), mlir::cast<mlir::StringAttr>(scan[1]).getValue().str());
+               }
+            }
+            gpuManager.releaseStaleArrays();
+         } catch (const std::exception& e) {
+            error.emit() << "Could not load the scanned tables to the GPU: " << e.what();
+            return;
+         }
+         timing["gpuTableUpload"] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::high_resolution_clock::now() - uploadStart).count() / 1000.0;
+      }
+#endif
    }
 };
 class DefaultImperativeLowering : public LoweringStep {
@@ -283,6 +340,20 @@ class DefaultQueryExecuter : public QueryExecuter {
          exit(1);
       }
       auto* catalog = executionContext->getSession().getCatalog().get();
+#if GPU_ENABLED == 1
+      // Let the device memory manager reclaim the query's memory on every exit from execute()
+      // (after the result processor below has read the results), while the query's task runs:
+      // not in ~ExecutionContext, which the scheduler may run only after the Session is gone.
+      // It runs during unwinding too, where a second exception would terminate: reported instead.
+      // Until a GPU query of the session has created the manager, this does nothing.
+      auto resetGPUState = llvm::make_scope_exit([&]() {
+         try {
+            executionContext->getSession().resetGPUStateForQuery();
+         } catch (const std::exception& e) {
+            std::cerr << "resetting the GPU state after the query failed: " << e.what() << std::endl;
+         }
+      });
+#endif
 
       if (!queryExecutionConfig->frontend) {
          std::cerr << "Frontend is missing" << std::endl;
@@ -407,9 +478,24 @@ std::unique_ptr<QueryExecutionConfig> createQueryExecutionConfig(execution::Exec
    } else {
       config->frontend = createMLIRFrontend();
    }
-   config->queryOptimizer = std::make_unique<DefaultQueryOptimizer>();
-   config->loweringSteps.emplace_back(std::make_unique<RelAlgLoweringStep>());
-   config->loweringSteps.emplace_back(std::make_unique<SubOpLoweringStep>());
+   // In GPU mode the steps that stay on the host run sequentially.
+   config->parallel = !(GPU_ENABLED && runMode == ExecutionMode::GPU);
+   // What the planner produces for the GPU backend (relalg::PlannerOptions). The other modes of a GPU
+   // build plan as a CPU-only build does.
+   relalg::PlannerOptions plannerOptions;
+   if (GPU_ENABLED && runMode == ExecutionMode::GPU) {
+      plannerOptions.buildSideGroupJoinAggregates = true;
+      plannerOptions.baseTableRestrictions = false; // the GPU table scan applies none
+      plannerOptions.indexJoins = false; // the persistent hash indices stay on the host
+      plannerOptions.markSingleMatchJoins = true;
+      plannerOptions.markSelectiveProbes = true;
+      // LINGODB_DISABLE_GROUPJOIN: plain joins and aggregations instead, to compare against.
+      plannerOptions.groupJoins = std::getenv("LINGODB_DISABLE_GROUPJOIN") == nullptr;
+   }
+   config->queryOptimizer = std::make_unique<DefaultQueryOptimizer>(plannerOptions);
+   config->loweringSteps.emplace_back(std::make_unique<RelAlgLoweringStep>(plannerOptions));
+   // A GPU build places steps on the GPU only in GPU mode; the other modes lower for the CPU.
+   config->loweringSteps.emplace_back(std::make_unique<SubOpLoweringStep>(GPU_ENABLED && runMode == ExecutionMode::GPU));
    config->loweringSteps.emplace_back(std::make_unique<DefaultImperativeLowering>());
 #if defined(ASAN_ACTIVE)
    if (runMode == ExecutionMode::DEBUGGING) {
@@ -427,7 +513,7 @@ std::unique_ptr<QueryExecutionConfig> createQueryExecutionConfig(execution::Exec
       config->executionBackend = createLLVMProfilingBackend();
    } else if (runMode == ExecutionMode::GPU) {
 #if GPU_ENABLED == 1
-      config->executionBackend = createGPULLVMBackend();
+      config->executionBackend = createGPUBackend();
 #endif
    } else if (runMode == ExecutionMode::BASELINE || runMode == ExecutionMode::BASELINE_SPEED) {
 #if BASELINE_ENABLED == 1

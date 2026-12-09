@@ -13,6 +13,7 @@ add_library(runtime OBJECT
         Buffer.cpp
         SimpleState.cpp
         LazyJoinHashtable.cpp
+        OpenAddressingMultiMap.cpp
         SegmentTreeView.cpp
         Hashtable.cpp
         PreAggregationHashtable.cpp
@@ -39,12 +40,7 @@ add_library(runtime OBJECT
         storage/Restrictions.cpp
         PythonRuntime.cpp
 )
-set(COMPILE_DEFS "")
-if (ENABLE_GPU_BACKEND)
-    list(APPEND COMPILE_DEFS "GPU_ENABLED=1")
-else ()
-    list(APPEND COMPILE_DEFS "GPU_ENABLED=0")
-endif (ENABLE_GPU_BACKEND)
+set(COMPILE_DEFS ${LINGODB_GPU_DEFS})
 
 target_compile_definitions(runtime PUBLIC ${COMPILE_DEFS})
 

@@ -4,6 +4,7 @@
 #include "lingodb/compiler/Dialect/util/UtilOps.h"
 #include "lingodb/compiler/Dialect/util/UtilTypes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 
 namespace {
 std::unordered_map<std::string, lingodb::compiler::dialect::util::FunctionSpec>& getFunctions() {
@@ -37,18 +38,46 @@ mlir::Value lingodb::compiler::dialect::util::FunctionHelper::convertValue(mlir:
 }
 mlir::func::CallOp lingodb::compiler::dialect::util::FunctionHelper::call(mlir::OpBuilder& builder, mlir::Location loc, const FunctionSpec& function, mlir::ValueRange values) {
    auto fnHelper = builder.getContext()->getLoadedDialect<UtilDialect>()->getFunctionHelper();
-   mlir::func::FuncOp funcOp = fnHelper.parentModule.lookupSymbol<mlir::func::FuncOp>(function.getMangledName());
-   if (!funcOp) {
-      mlir::OpBuilder::InsertionGuard insertionGuard(builder);
-      builder.setInsertionPointToStart(fnHelper.parentModule.getBody());
-      funcOp = builder.create<mlir::func::FuncOp>(fnHelper.parentModule.getLoc(), function.getMangledName(), builder.getFunctionType(function.getParameterTypes()(builder.getContext()), function.getResultTypes()(builder.getContext())), builder.getStringAttr("private"), mlir::ArrayAttr{}, mlir::ArrayAttr{});
+   std::string funcName = function.getMangledName();
+   mlir::func::FuncOp funcOp;
+   if (function.getCudaName()) {
+      if (!values.empty()) { // hack for now assume that there are always at least one argument
+         auto gpuModule = values[0].getParentBlock()->getParentOp()->getParentOfType<mlir::gpu::GPUModuleOp>();
+         if (gpuModule) {
+            funcName = function.getCudaName().value();
+            funcOp = gpuModule.lookupSymbol<mlir::func::FuncOp>(funcName);
+            if (!funcOp) {
+               mlir::OpBuilder::InsertionGuard insertionGuard(builder);
+               builder.setInsertionPointToStart(gpuModule.getBody());
+               funcOp = builder.create<mlir::func::FuncOp>(gpuModule.getLoc(), funcName, builder.getFunctionType(function.getParameterTypes()(builder.getContext()), function.getResultTypes()(builder.getContext())), builder.getStringAttr("private"), mlir::ArrayAttr{}, mlir::ArrayAttr{});
+               // add zeroext to boolean parameters for conversion i1 (llvm) -> bool (C++)
+               for (unsigned i = 0; i < funcOp.getNumArguments(); ++i) {
+                  auto argType = funcOp.getFunctionType().getInput(i);
+                  if (auto intType = mlir::dyn_cast<mlir::IntegerType>(argType)) {
+                     if (intType.getWidth() == 1) {
+                        funcOp.setArgAttr(i, "llvm.zeroext", builder.getUnitAttr());
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
 
-      // add zeroext to boolean parameters for conversion i1 (llvm) -> bool (C++)
-      for (unsigned i = 0; i < funcOp.getNumArguments(); ++i) {
-         auto argType = funcOp.getFunctionType().getInput(i);
-         if (auto intType = mlir::dyn_cast<mlir::IntegerType>(argType)) {
-            if (intType.getWidth() == 1) {
-               funcOp.setArgAttr(i, "llvm.zeroext", builder.getUnitAttr());
+   if (!funcOp) {
+      mlir::ModuleOp module = fnHelper.parentModule;
+      funcOp = module.lookupSymbol<mlir::func::FuncOp>(funcName);
+      if (!funcOp) {
+         mlir::OpBuilder::InsertionGuard insertionGuard(builder);
+         builder.setInsertionPointToStart(module.getBody());
+         funcOp = builder.create<mlir::func::FuncOp>(module.getLoc(), funcName, builder.getFunctionType(function.getParameterTypes()(builder.getContext()), function.getResultTypes()(builder.getContext())), builder.getStringAttr("private"), mlir::ArrayAttr{}, mlir::ArrayAttr{});
+         // add zeroext to boolean parameters for conversion i1 (llvm) -> bool (C++)
+         for (unsigned i = 0; i < funcOp.getNumArguments(); ++i) {
+            auto argType = funcOp.getFunctionType().getInput(i);
+            if (auto intType = mlir::dyn_cast<mlir::IntegerType>(argType)) {
+               if (intType.getWidth() == 1) {
+                  funcOp.setArgAttr(i, "llvm.zeroext", builder.getUnitAttr());
+               }
             }
          }
       }
@@ -72,7 +101,7 @@ std::function<mlir::ResultRange(mlir::ValueRange)> lingodb::compiler::dialect::u
    return fn;
 }
 
-lingodb::compiler::dialect::util::FunctionSpec::FunctionSpec(const std::string& name, const std::string& mangledName, const std::function<std::vector<mlir::Type>(mlir::MLIRContext*)>& parameterTypes, const std::function<std::vector<mlir::Type>(mlir::MLIRContext*)>& resultTypes, void* (*getPointer)()) : name(name), mangledName(mangledName), parameterTypes(parameterTypes), resultTypes(resultTypes), getPointer(getPointer) {
+lingodb::compiler::dialect::util::FunctionSpec::FunctionSpec(const std::string& name, const std::string& mangledName, const std::function<std::vector<mlir::Type>(mlir::MLIRContext*)>& parameterTypes, const std::function<std::vector<mlir::Type>(mlir::MLIRContext*)>& resultTypes, void* (*getPointer)(), std::optional<std::string> cudaName) : name(name), mangledName(mangledName), cudaName(cudaName), parameterTypes(parameterTypes), resultTypes(resultTypes), getPointer(getPointer) {
    getFunctions().insert({mangledName, *this});
 }
 

@@ -28,7 +28,14 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/InitAllExtensions.h"
 #include "mlir/Parser/Parser.h"
+#if GPU_ENABLED == 1
+#ifdef LINGODB_GPU_CUDA
 #include "mlir/Target/LLVM/NVVM/Target.h"
+#else
+#include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
+#include "mlir/Target/LLVM/ROCDL/Target.h"
+#endif
+#endif
 #include "mlir/Target/LLVMIR/Dialect/All.h"
 #include <llvm/Support/ErrorOr.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -59,7 +66,12 @@ void lingodb::execution::initializeContext(mlir::MLIRContext& context, bool incl
 #if GPU_ENABLED == 1
    registry.insert<mlir::async::AsyncDialect>();
    registry.insert<mlir::gpu::GPUDialect>();
+#ifdef LINGODB_GPU_CUDA
    mlir::NVVM::registerNVVMTargetInterfaceExternalModels(registry);
+#else
+   registry.insert<mlir::ROCDL::ROCDLDialect>();
+   mlir::ROCDL::registerROCDLTargetInterfaceExternalModels(registry);
+#endif
 #endif
    if (includeLLVM) {
       mlir::registerAllExtensions(registry);

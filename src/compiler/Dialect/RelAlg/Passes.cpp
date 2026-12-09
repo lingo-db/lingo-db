@@ -14,7 +14,7 @@ void relalg::setStaticCatalog(std::shared_ptr<lingodb::catalog::Catalog> catalog
    std::cerr << "Warning: setting static catalog, should only be used in combination with mlir-db-opt" << std::endl;
    staticCatalog = catalog;
 }
-void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::Catalog* catalog) {
+void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::Catalog* catalog, const PlannerOptions& options) {
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createSimplifyAggregationsPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createExtractNestedOperatorsPass());
    pm.addPass(mlir::createCSEPass());
@@ -25,7 +25,7 @@ void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::C
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createImplicitToExplicitJoinsPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createInferNotNullConditionsPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createDecomposeLambdasPass());
-   pm.addNestedPass<mlir::func::FuncOp>(relalg::createPushdownPass());
+   pm.addNestedPass<mlir::func::FuncOp>(relalg::createPushdownPass(options.baseTableRestrictions));
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createUnnestingPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createColumnFoldingPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createDecomposeLambdasPass());
@@ -33,15 +33,19 @@ void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::C
       pm.addNestedPass<mlir::func::FuncOp>(relalg::createAttachMetaDataPass(*catalog));
    }
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createEliminateTrivialJoinPass());
-   pm.addNestedPass<mlir::func::FuncOp>(relalg::createPushdownPass());
+   pm.addNestedPass<mlir::func::FuncOp>(relalg::createPushdownPass(options.baseTableRestrictions));
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createReduceGroupByKeysPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createExpandTransitiveEqualities());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createOptimizeJoinOrderPass());
 
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createCombinePredicatesPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createEliminateNullableTypesPass());
-   pm.addNestedPass<mlir::func::FuncOp>(relalg::createOptimizeImplementationsPass());
+   pm.addNestedPass<mlir::func::FuncOp>(relalg::createOptimizeImplementationsPass(options));
    if (catalog) {
+      if (options.markSingleMatchJoins) {
+         // While the metadata (primary keys) is attached and the join implementations are chosen.
+         pm.addNestedPass<mlir::func::FuncOp>(relalg::createStampSingleMatchPass());
+      }
       pm.addNestedPass<mlir::func::FuncOp>(relalg::createDetachMetaDataPass());
    }
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createCommonSubtreeEliminationPass());

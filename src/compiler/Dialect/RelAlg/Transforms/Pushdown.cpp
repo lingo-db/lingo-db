@@ -224,8 +224,13 @@ class SingleJoinToInnerJoin : public mlir::RewritePattern {
 class Pushdown : public mlir::PassWrapper<Pushdown, mlir::OperationPass<mlir::func::FuncOp>> {
    virtual llvm::StringRef getArgument() const override { return "relalg-pushdown"; }
 
+   // Whether the table scan applies base-table restrictions; otherwise selections stay selections.
+   bool baseTableRestrictions;
+
    public:
    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Pushdown)
+   explicit Pushdown(bool baseTableRestrictions) : baseTableRestrictions(baseTableRestrictions) {}
+
    private:
    llvm::DenseSet<mlir::Operation*> toErase;
    size_t countUses(Operator o) {
@@ -593,7 +598,7 @@ class Pushdown : public mlir::PassWrapper<Pushdown, mlir::OperationPass<mlir::fu
                        return topush;
                     })
                     .Case<relalg::BaseTableOp>([&](relalg::BaseTableOp baseTableOp) -> Operator {
-                       if (!pushdownRestrictions.getValue()) {
+                       if (!baseTableRestrictions || !pushdownRestrictions.getValue()) {
                           topush.setChildren({baseTableOp});
                           return topush;
                        }
@@ -706,4 +711,4 @@ class Pushdown : public mlir::PassWrapper<Pushdown, mlir::OperationPass<mlir::fu
 };
 } // end anonymous namespace
 
-std::unique_ptr<mlir::Pass> relalg::createPushdownPass() { return std::make_unique<Pushdown>(); }
+std::unique_ptr<mlir::Pass> relalg::createPushdownPass(bool baseTableRestrictions) { return std::make_unique<Pushdown>(baseTableRestrictions); }

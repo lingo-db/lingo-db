@@ -1,0 +1,45 @@
+name: GPU Docker Job
+on: [push]
+
+jobs:
+  gpu-test:
+    runs-on: gpu
+    container:
+      image: ghcr.io/lingo-db/lingodb-gpu-dev:bcb729f9f9d4e77302afce918d7a118fd471ba66
+      options: --gpus all
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test GPU access
+        run: |
+          nvidia-smi
+          nvcc --version
+
+      - name: Build LingoDB with GPU support
+        run : |
+          mkdir -p build/lingodb-gpu
+          ln -sf /usr/bin/clang++-18 /usr/bin/clang++
+          cmake -G Ninja . -B build/lingodb-gpu -DCMAKE_BUILD_TYPE=Release -DENABLE_GPU_BACKEND=ON -DENABLE_TESTS=ON -DENABLE_MIMALLOC=OFF -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_C_COMPILER=clang-18
+          cmake --build build/lingodb-gpu --target all -j $(nproc)
+          make resources/data/ssb_simplified-1/.stamp
+          LINGODB_EXECUTION_MODE=GPU build/lingodb-gpu/run-sql resources/sql/ssb_simplified/11.sql resources/data/ssb_simplified-1
+          LINGODB_EXECUTION_MODE=GPU build/lingodb-gpu/run-sql resources/sql/ssb_simplified/41.sql resources/data/ssb_simplified-1
+        env:
+          ENABLE_MIMALLOC: "OFF"
+
+      - name: Test standalone CUDA query tool
+        run: |
+          REPO_ROOT=$(pwd)
+          git config --global --add safe.directory "$REPO_ROOT"
+          bash tools/standalone-query/create-cuda.sh \
+            resources/sql/ssb_simplified/41.sql \
+            resources/data/ssb_simplified-1 \
+            build/lingodb-gpu \
+            /standalone-dir \
+            gh-ci-standalone-cuda-test-branch
+          cd /standalone-dir
+          mkdir build && cd build
+          cmake -DCMAKE_BUILD_TYPE=Release ..
+          cmake --build . -j $(nproc)
+          ./main $REPO_ROOT/resources/data/ssb_simplified-1

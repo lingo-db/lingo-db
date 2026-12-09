@@ -108,3 +108,15 @@ void lingodb::runtime::DumpRuntime::dumpChar(bool null, uint64_t val, size_t byt
       std::cout << "(\"" << std::string(chars, bytes) << "\")" << std::endl;
    }
 }
+
+void lingodb::runtime::DumpRuntime::kernelTimer(runtime::VarLen32 kernelName, bool start) {
+   static std::chrono::time_point<std::chrono::high_resolution_clock> startTime;
+   if (start) {
+      startTime = std::chrono::high_resolution_clock::now();
+   } else if (getenv("LINGODB_KERNEL_TIMES")) {
+      auto e = std::chrono::high_resolution_clock::now();
+      std::cerr << "[KTIME] " << kernelName.str() << " "
+                << std::chrono::duration_cast<std::chrono::microseconds>(e - startTime).count() / 1000.0
+                << " ms" << std::endl;
+   }
+}
