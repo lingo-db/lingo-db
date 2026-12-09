@@ -2,6 +2,24 @@
 
 add_mlir_conversion_library(MLIRSubOpToControlFlow
         SubOpToControlFlow.cpp
+        SubOpRewriter.cpp
+        Patterns/ResultTable.cpp
+        Patterns/SimpleState.cpp
+        Patterns/ThreadLocal.cpp
+        Patterns/Table.cpp
+        Patterns/Buffer.cpp
+        Patterns/HashMap.cpp
+        Patterns/HashMultiMap.cpp
+        Patterns/ExternalHashIndex.cpp
+        Patterns/SortedView.cpp
+        Patterns/Views.cpp
+        Patterns/ContinuousView.cpp
+        Patterns/Heap.cpp
+        Patterns/PreAggregation.cpp
+        Patterns/PreAggregationLookup.cpp
+        Patterns/Reduce.cpp
+        Patterns/ReduceLock.cpp
+        Patterns/TupleStream.cpp
 
         ADDITIONAL_HEADER_DIRS
         ../../../lingodb/compiler/Conversion/SubOpToControlFlow
