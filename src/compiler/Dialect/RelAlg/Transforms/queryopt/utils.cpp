@@ -2,6 +2,7 @@
 
 #include "lingodb/compiler/Dialect/RelAlg/Transforms/queryopt/QueryGraph.h"
 
+#include <cmath>
 #include <unordered_set>
 
 namespace {
@@ -218,9 +219,23 @@ std::shared_ptr<Plan> Plan::joinPlans(NodeSet s1, NodeSet s2, std::shared_ptr<Pl
 
    if (specialJoin) {
       double estimatedResultSize;
-      switch (relalg::detail::getBinaryOperatorType(specialJoin)) {
-         case detail::BinaryOperatorType::AntiSemiJoin: estimatedResultSize = p1->getRows() - std::min(p1->getRows(), p1->getRows() * p2->getRows() * totalSelectivity); break;
-         case detail::BinaryOperatorType::SemiJoin: estimatedResultSize = std::min(p1->getRows(), p1->getRows() * p2->getRows() * totalSelectivity); break;
+      auto binOpType = relalg::detail::getBinaryOperatorType(specialJoin);
+      switch (binOpType) {
+         case detail::BinaryOperatorType::AntiSemiJoin:
+         case detail::BinaryOperatorType::SemiJoin: {
+            // p1*p2*totalSelectivity is the expected number of matching (left,right) PAIRS, not the
+            // number of left rows that match. `min(p1, pairs)` therefore saturates to p1 as soon as
+            // the avg fan-out reaches 1, collapsing the anti-join to exactly 0 (e.g. TPC-H q22:
+            // customers ANTI orders -> 0 estimated, ~500k real). Model the per-left-row match
+            // probability under independence instead: with mu = expected matches per left row,
+            // P(>=1 match) = 1 - (1-s)^p2 ~= 1 - e^(-mu). This equals the pair count for selective
+            // joins (mu < 1) but never drives the anti-join to a hard 0.
+            double mu = p2->getRows() * totalSelectivity;
+            double semiSel = mu <= 0.0 ? 0.0 : -std::expm1(-mu); // 1 - e^(-mu), accurate for small mu
+            double semiRows = p1->getRows() * semiSel;
+            estimatedResultSize = binOpType == detail::BinaryOperatorType::SemiJoin ? semiRows : p1->getRows() - semiRows;
+            break;
+         }
          case detail::BinaryOperatorType::CollectionJoin:
          case detail::BinaryOperatorType::OuterJoin: //todo: not really correct, but we would need to split singlejoin/outerjoin
          case detail::BinaryOperatorType::MarkJoin: estimatedResultSize = p1->getRows(); break;
