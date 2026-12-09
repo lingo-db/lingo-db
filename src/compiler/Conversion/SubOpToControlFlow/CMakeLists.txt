@@ -21,6 +21,7 @@ add_mlir_conversion_library(MLIRSubOpToControlFlow
         Patterns/PreAggregationLookup.cpp
         Patterns/Reduce.cpp
         Patterns/ReduceLock.cpp
+        Patterns/Buffering.cpp
         Patterns/TupleStream.cpp
         # A plugged-in GPU backend's lowering (its populateBackendPatternsGPU), see cmake/GpuBackend<TARGET>.cmake.
         ${LINGODB_GPU_BACKEND_LOWERING_SOURCES}

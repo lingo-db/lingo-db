@@ -1,5 +1,6 @@
 #include "lingodb/runtime/GPU/CUDA/CudaMemPool.cuh"
 #include "lingodb/runtime/GPU/CUDA/QueryAlloc.h"
+#include "lingodb/runtime/GPU/CUDA/WarpBufferSlice.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -39,6 +40,7 @@ extern "C" void mgpu_free_query_allocs() {
 }
 
 extern "C" void mgpu_set_allocator(void* alloc);
+extern "C" void mgpu_set_buffer_space(void* alloc);
 extern "C" void mgpu_set_launch_caps(intptr_t maxGrid, intptr_t maxBlock);
 
 // Launched cooperatively at pool creation, so ROCm's one-time cooperative-launch setup (~20 ms) is
@@ -59,6 +61,12 @@ CUDAMemoryPool::CUDAMemoryPool(int32_t device_id, size_t retainBytesThreshold) :
    auto bumpAllocator = BumpAllocator::create();
    BumpAllocator::setAllocator(bumpAllocator);
    mgpu_set_allocator(bumpAllocator);
+   void* bufferSpace;
+   // One warp-buffer slice per block (getSmemPtr): launches are clamped to at most 4 blocks per SM
+   // (launch caps below), with twice that in slices.
+   const size_t numBlockSlices = static_cast<size_t>(getSMCount(device_id)) * 8;
+   CHECK_CUDA_ERROR(cudaMalloc(&bufferSpace, static_cast<size_t>(cudaRT::kWarpBufferSliceBytes) * numBlockSlices));
+   mgpu_set_buffer_space(bufferSpace);
 
    // The launch caps that the per-worker local-state arrays are sized for.
    const intptr_t maxGrid = static_cast<intptr_t>(getSMCount(device_id)) * kBlocksPerSMHeadroom * static_cast<intptr_t>(getBlocksPerSM(device_id));

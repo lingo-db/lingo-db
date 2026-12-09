@@ -690,12 +690,31 @@ def FilterOp : SubOperator_Op<"filter", [Pure,SubOperator,DeclareOpInterfaceMeth
         }];
 }
 
+def FilterEmptyListOp : SubOperator_Op<"filter_empty_list", [SubOperator]> {
+    let summary = "drop tuples whose key is bloom-negative in the state -- early termination BEFORE the lookup";
+    let arguments = (ins TupleStream : $stream, AnyType : $state, ArrayAttr : $keys );
+    let results = (outs TupleStream : $res);
+    let assemblyFormat = [{  $stream $state `:` type($state) custom<CustRefArr>($keys)  attr-dict }];
+    let extraClassDeclaration = [{
+        mlir::Operation* cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, lingodb::compiler::dialect::subop::ColumnMapping& columnMapping);
+    }];
+}
 def RenamingOp : SubOperator_Op<"rename", [Pure,SubOperator]> {
     let summary = "rename columns";
 
     let arguments = (ins TupleStream:$stream,ArrayAttr:$columns);
     let results = (outs TupleStream:$result);
     let assemblyFormat = [{ $stream `renamed` `:` custom<CustDefArr>($columns) attr-dict-with-keyword }];
+	let extraClassDeclaration = [{
+		mlir::Operation* cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, lingodb::compiler::dialect::subop::ColumnMapping& columnMapping);
+	}];
+}
+def BufferingOp : SubOperator_Op<"buffering", [Pure,SubOperator]> {
+    let summary = "buffers incoming tuple until 'enough' are collected '";
+
+    let arguments = (ins TupleStream:$stream,ArrayAttr:$columns);
+    let results = (outs TupleStream:$result);
+    let assemblyFormat = [{ $stream `renamed` `:` custom<CustRefArr>($columns) attr-dict-with-keyword }];
 	let extraClassDeclaration = [{
 		mlir::Operation* cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, lingodb::compiler::dialect::subop::ColumnMapping& columnMapping);
 	}];

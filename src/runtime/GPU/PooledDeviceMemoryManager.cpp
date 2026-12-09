@@ -1,4 +1,5 @@
 #include "lingodb/runtime/GPU/PooledDeviceMemoryManager.h"
+#include "lingodb/runtime/GPU/CUDA/WarpBufferSlice.h"
 
 #include <algorithm>
 #include <cassert>
@@ -92,6 +93,11 @@ uint32_t runtime::PooledDeviceMemoryManager::getSMCount() {
 // in one warp-buffer slice.
 runtime::DeviceMemoryManager::LaunchGeometry runtime::PooledDeviceMemoryManager::getScanLaunchGeometry(int64_t numBatches, bool probes, int32_t warpBufferBytes) {
    int64_t blockLimit = -1;
+   if (warpBufferBytes > 0) {
+      const int64_t warps = std::max<int64_t>(cudaRT::kWarpBufferSliceBytes / warpBufferBytes, 1);
+      const int64_t threads = warps * memoryPool->getWarpSize(0);
+      if (threads < kMaxThreadsPerBlock) blockLimit = threads;
+   }
    return {-1, blockLimit};
 }
 

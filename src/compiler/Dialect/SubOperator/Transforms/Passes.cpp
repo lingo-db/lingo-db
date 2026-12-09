@@ -9,6 +9,9 @@ void subop::registerSubOpTransformations() {
       return subop::createPullGatherUpPass();
    });
    ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
+      return subop::createInsertGPUWarpBuffersPass();
+   });
+   ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
       return subop::createReuseLocalPass();
    });
    ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {

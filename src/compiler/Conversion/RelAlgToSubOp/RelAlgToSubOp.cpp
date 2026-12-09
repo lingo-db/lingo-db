@@ -50,7 +50,8 @@ struct RelalgToSubOpLoweringPass
    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RelalgToSubOpLoweringPass)
    virtual llvm::StringRef getArgument() const override { return "to-subop"; }
 
-   RelalgToSubOpLoweringPass() {}
+   relalg::PlannerOptions options;
+   explicit RelalgToSubOpLoweringPass(const relalg::PlannerOptions& options = {}) : options(options) {}
    void getDependentDialects(DialectRegistry& registry) const override {
       registry.insert<LLVM::LLVMDialect, db::DBDialect, scf::SCFDialect, mlir::cf::ControlFlowDialect, util::UtilDialect, memref::MemRefDialect, arith::ArithDialect, relalg::RelAlgDialect, subop::SubOperatorDialect>();
    }
@@ -1095,7 +1096,16 @@ std::pair<mlir::Block*, mlir::ArrayAttr> createVerifyEqFnForTuple(mlir::Conversi
    return {helper.getMapBlock(), helper.getColRefs()};
 }
 
-static mlir::Value translateHJ(mlir::Value left, mlir::Value right, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Location loc, std::function<mlir::Value(mlir::Value, mlir::ConversionPatternRewriter& rewriter)> fn, bool buildKeyUnique = false) {
+// GPU buffering correctness: the per-warp buffer that InsertGPUWarpBuffersPass
+// inserts after a join's scan_list only stays within its fixed 2 x warp-size
+// slots when each probe yields <=1 match -- otherwise one outer row's
+// warp-summed fan-out overruns it (silent cross-warp corruption, e.g. q9). The
+// `buildKeyUnique` attr (stamped by the relalg StampSingleMatch pass while the
+// PK / FunctionalDependencies are still available) marks exactly those joins;
+// translateNL/translateNLWithMarker read it and stamp the produced scan_list
+// `single_match`, which is the gate the pass checks. Growing joins fall back
+// to the (correct, if divergent) inline path.
+static mlir::Value translateHJ(mlir::Value left, mlir::Value right, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Location loc, std::function<mlir::Value(mlir::Value, mlir::ConversionPatternRewriter& rewriter)> fn, bool buildKeyUnique = false, bool selectiveProbe = false) {
    auto keyColumns = relalg::ColumnSet::fromArrayAttr(hashRight);
    MaterializationHelper keyHelper(hashRight, rewriter.getContext());
    auto valueColumns = columns;
@@ -1112,6 +1122,9 @@ static mlir::Value translateHJ(mlir::Value left, mlir::Value right, mlir::ArrayA
    auto [entryDef, entryRef] = createColumn(entryRefType, "lookup", "entryref");
    auto afterLookup = rewriter.create<subop::LookupOp>(loc, tuples::TupleStreamType::get(rewriter.getContext()), left, multiMap, hashLeft, listDef);
    afterLookup.getEqFn().push_back(createEqFn(rewriter, hashRight, hashLeft, nullsEqual, loc));
+   // Mark a selective probe (build << probe -> most probe rows miss): InsertGPUWarpBuffersPass uses
+   // this to insert a bloom prefilter + buffering (subop.filter_empty_list) and densify the join.
+   if (selectiveProbe) afterLookup->setAttr("subop_selective_probe", rewriter.getUnitAttr());
    auto nestedMapOp = rewriter.create<subop::NestedMapOp>(loc, tuples::TupleStreamType::get(rewriter.getContext()), afterLookup, rewriter.getArrayAttr(listRef));
    auto* b = new Block;
    mlir::Value tuple = b->addArgument(tuples::TupleType::get(rewriter.getContext()), loc);
@@ -1207,11 +1220,11 @@ static mlir::Value translateINLJ(mlir::Value left, mlir::Value right, mlir::Arra
    }
    return nestedMapOp.getRes();
 }
-static mlir::Value translateNL(mlir::Value left, mlir::Value right, bool useHash, bool useIndexNestedLoop, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Operation* op, std::function<mlir::Value(mlir::Value, mlir::ConversionPatternRewriter& rewriter)> fn) {
+static mlir::Value translateNL(mlir::Value left, mlir::Value right, bool useHash, bool useIndexNestedLoop, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Operation* op, std::function<mlir::Value(mlir::Value, mlir::ConversionPatternRewriter& rewriter)> fn, bool selectiveProbe = false) {
    // buildKeyUnique was stamped on the join op by the RelAlg StampSingleMatch pass.
    bool buildKeyUnique = op && op->hasAttr("buildKeyUnique");
    if (useHash) {
-      return translateHJ(left, right, nullsEqual, hashLeft, hashRight, columns, rewriter, op->getLoc(), fn, buildKeyUnique);
+      return translateHJ(left, right, nullsEqual, hashLeft, hashRight, columns, rewriter, op->getLoc(), fn, buildKeyUnique, selectiveProbe);
    } else if (useIndexNestedLoop) {
       return translateINLJ(left, right, nullsEqual, hashLeft, hashRight, columns, rewriter, op, fn);
    } else {
@@ -1313,6 +1326,14 @@ static mlir::Value anyTuple(mlir::Value stream, tuples::ColumnDefAttr markerDefA
    return rewriter.create<subop::ScanOp>(loc, markerState, createColumnDefMemberMappingAttr(rewriter.getContext(), {{markerName, markerDefAttr}}));
 }
 
+// Estimated output cardinality stamped on a relational op by the join-order optimizer; 0 if absent.
+static double estimatedRows(mlir::Operation* op) {
+   if (!op) return 0.0;
+   if (auto f = op->getAttrOfType<mlir::FloatAttr>("rows")) return f.getValueAsDouble();
+   if (auto i = op->getAttrOfType<mlir::IntegerAttr>("rows")) return static_cast<double>(i.getInt());
+   return 0.0;
+}
+
 class CrossProductLowering : public OpConversionPattern<relalg::CrossProductOp> {
    const RequiredColumnsMap& requiredColumns;
 
@@ -1329,10 +1350,11 @@ class CrossProductLowering : public OpConversionPattern<relalg::CrossProductOp> 
 };
 class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
    const RequiredColumnsMap& requiredColumns;
+   bool markSelectiveProbes;
 
    public:
-   InnerJoinNLLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns)
-      : OpConversionPattern<relalg::InnerJoinOp>(typeConverter, context), requiredColumns(requiredColumns) {}
+   InnerJoinNLLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns, bool markSelectiveProbes)
+      : OpConversionPattern<relalg::InnerJoinOp>(typeConverter, context), requiredColumns(requiredColumns), markSelectiveProbes(markSelectiveProbes) {}
 
    LogicalResult matchAndRewrite(relalg::InnerJoinOp innerJoinOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
       auto loc = innerJoinOp->getLoc();
@@ -1341,9 +1363,10 @@ class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
       auto rightHash = innerJoinOp->getAttrOfType<mlir::ArrayAttr>("rightHash");
       auto leftHash = innerJoinOp->getAttrOfType<mlir::ArrayAttr>("leftHash");
       auto nullsEqual = innerJoinOp->getAttrOfType<mlir::ArrayAttr>("nullsEqual");
-      rewriter.replaceOp(innerJoinOp, translateNL(adaptor.getRight(), adaptor.getLeft(), useHash, useIndexNestedLoop, nullsEqual, rightHash, leftHash, requiredColumns.lookup(mlir::cast<Operator>(innerJoinOp.getLeft().getDefiningOp())), rewriter, innerJoinOp, [loc, &innerJoinOp](mlir::Value v, mlir::ConversionPatternRewriter& rewriter) -> mlir::Value {
-                            return translateSelection(v, innerJoinOp.getPredicate(), rewriter, loc);
-                         }));
+      double probeRows = estimatedRows(innerJoinOp.getRight().getDefiningOp());
+      double buildRows = estimatedRows(innerJoinOp.getLeft().getDefiningOp());
+      bool selectiveProbe = markSelectiveProbes && useHash && probeRows > 0.0 && buildRows > 0.0 && (buildRows / probeRows < 0.7);
+      rewriter.replaceOp(innerJoinOp, translateNL(adaptor.getRight(), adaptor.getLeft(), useHash, useIndexNestedLoop, nullsEqual, rightHash, leftHash, requiredColumns.lookup(mlir::cast<Operator>(innerJoinOp.getLeft().getDefiningOp())), rewriter, innerJoinOp, [loc, &innerJoinOp](mlir::Value v, mlir::ConversionPatternRewriter& rewriter) -> mlir::Value { return translateSelection(v, innerJoinOp.getPredicate(), rewriter, loc); }, selectiveProbe));
       return success();
    }
 };
@@ -3103,7 +3126,7 @@ void RelalgToSubOpLoweringPass::runOnOperation() {
    patterns.insert<ConstRelationLowering>(typeConverter, ctxt);
    patterns.insert<MarkJoinLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<CrossProductLowering>(typeConverter, ctxt, requiredColumns);
-   patterns.insert<InnerJoinNLLowering>(typeConverter, ctxt, requiredColumns);
+   patterns.insert<InnerJoinNLLowering>(typeConverter, ctxt, requiredColumns, options.markSelectiveProbes);
    patterns.insert<AggregationLowering>(typeConverter, ctxt);
    patterns.insert<WindowLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<SemiJoinLowering>(typeConverter, ctxt, requiredColumns);
@@ -3125,11 +3148,11 @@ void RelalgToSubOpLoweringPass::runOnOperation() {
 }
 } //namespace
 std::unique_ptr<mlir::Pass>
-relalg::createLowerToSubOpPass() {
-   return std::make_unique<RelalgToSubOpLoweringPass>();
+relalg::createLowerToSubOpPass(const PlannerOptions& options) {
+   return std::make_unique<RelalgToSubOpLoweringPass>(options);
 }
-void relalg::createLowerRelAlgToSubOpPipeline(mlir::OpPassManager& pm) {
-   pm.addPass(relalg::createLowerToSubOpPass());
+void relalg::createLowerRelAlgToSubOpPipeline(mlir::OpPassManager& pm, const PlannerOptions& options) {
+   pm.addPass(relalg::createLowerToSubOpPass(options));
 }
 void relalg::registerRelAlgToSubOpConversionPasses() {
    ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
@@ -3138,5 +3161,5 @@ void relalg::registerRelAlgToSubOpConversionPasses() {
    mlir::PassPipelineRegistration<EmptyPipelineOptions>(
       "lower-relalg-to-subop",
       "",
-      relalg::createLowerRelAlgToSubOpPipeline);
+      [](mlir::OpPassManager& pm) { relalg::createLowerRelAlgToSubOpPipeline(pm); });
 }

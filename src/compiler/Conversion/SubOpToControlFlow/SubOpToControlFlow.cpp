@@ -42,6 +42,7 @@ PatternList getGPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    populateHashMultiMapPatternsGPU(registrar);
    populateExternalHashIndexPatternsGPU(registrar);
    populateViewsPatternsGPU(registrar);
+   populateBufferingPatternsGPU(registrar);
    populateTupleStreamPatternsGPU(registrar);
    return patterns;
 }
@@ -156,6 +157,7 @@ PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    populateHeapPatternsCPU(registrar);
    populatePreAggregationPatternsCPU(registrar);
    populateReducePatternsCPU(registrar);
+   populateBufferingPatternsCPU(registrar);
    populateTupleStreamPatternsCPU(registrar);
    return patterns;
 }
@@ -316,6 +318,14 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
          return getOAMultiMapSlotStorage(nullptr, oaType, &typeConverter).getRefType();
       }
       return mlir::TupleType::get(t.getContext(), {util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8)), mlir::IndexType::get(t.getContext())});
+   });
+   typeConverter.addConversion([&](subop::TableEntryRefType t) -> Type {
+      llvm::SmallVector<mlir::Type> arrays;
+      for (size_t i = 0; i < t.getMembers().getMembers().size(); i++) {
+         arrays.push_back(arrow::ArrayType::get(ctxt));
+      }
+      auto arrayTupleType = mlir::TupleType::get(ctxt, arrays);
+      return mlir::TupleType::get(ctxt, {mlir::IndexType::get(ctxt), arrayTupleType});
    });
 
    //basic tuple stream manipulation

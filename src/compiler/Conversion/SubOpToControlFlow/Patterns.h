@@ -107,6 +107,8 @@ void populatePreAggregationPatternsCPU(PatternRegistrar& patterns);
 // Patterns/PreAggregationLookup.cpp; registered by the PreAggregation list above.
 void addPreAggrFragmentLookupPatternCPU(PatternRegistrar& patterns);
 void populateReducePatternsCPU(PatternRegistrar& patterns);
+void populateBufferingPatternsCPU(PatternRegistrar& patterns);
+void populateBufferingPatternsGPU(PatternRegistrar& patterns);
 void populateTupleStreamPatternsCPU(PatternRegistrar& patterns);
 void populateTupleStreamPatternsGPU(PatternRegistrar& patterns);
 // The GPU backend's own patterns, registered FIRST into the GPU list: a backend whose runtime needs

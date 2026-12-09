@@ -8,6 +8,7 @@
 #include "lingodb/runtime/GPU/CUDA/BumpAllocator.h"
 #include "lingodb/runtime/GPU/CUDA/CudaUtils.cuh"
 #include "lingodb/runtime/GPU/CUDA/helpers.cuh"
+#include "lingodb/runtime/GPU/CUDA/WarpBufferSlice.h"
 
 namespace {
 __device__ int largestPow2AtMost(int value) {
@@ -268,6 +269,77 @@ __device__ LINGODB_DEVICE_RT_KEEP uint32_t _mlir_ciface_getRoundedBatchLength(ui
 
 __device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_threadfenceBlock() {
    __threadfence_block();
+}
+
+// --- Warp buffers (subop.buffering) ---
+// Each warp of a scan block stages up to 2 * warpSize tuples per buffering in the block's slice of
+// the buffer space; the fill levels are in the block's dynamic shared memory, one per warp and
+// buffering.
+
+// getSmemPtr: the block's slice. Named for the shared memory the tuples were first staged in.
+__device__ uint8_t* bufferSpace = nullptr;
+__device__ LINGODB_DEVICE_RT_KEEP uint8_t* _mlir_ciface_getSmemPtr() {
+   return &bufferSpace[cudaRT::kWarpBufferSliceBytes * blockIdx.x];
+}
+
+__device__ __forceinline__ uint32_t* warpBufferOffsetPtr(uint32_t bufferNum) {
+   extern __shared__ uint32_t sharedMemory[];
+   const uint32_t numWarps = blockDim.x / warpSize;
+   return sharedMemory + numWarps * bufferNum + threadIdx.x / warpSize;
+}
+
+// The calling warp's buffer among a buffering's buffers starting at `baseOffset`.
+__device__ LINGODB_DEVICE_RT_KEEP int8_t* _mlir_ciface_getWarpBufferPtr(int8_t* baseOffset, uint32_t bufferItemSize) {
+   return baseOffset + bufferItemSize * (threadIdx.x / warpSize) * 2 * warpSize;
+}
+
+// (this lane's index among the active lanes << 32) | the active lane count.
+__device__ LINGODB_DEVICE_RT_KEEP uint64_t _mlir_ciface_reserveWarpBufferSlot() {
+   const unsigned int laneIndex = threadIdx.x % warpSize;
+   const auto activeMask = __activemask();
+   const uint64_t activeThreadIndex = __popcll(activeMask & ((1ULL << laneIndex) - 1));
+   const uint64_t activeThreadCount = __popcll(activeMask);
+   return (activeThreadIndex << 32) | activeThreadCount;
+}
+
+__device__ LINGODB_DEVICE_RT_KEEP uint32_t _mlir_ciface_warpBufferOffsetLoad(uint32_t bufferNum) {
+   return *warpBufferOffsetPtr(bufferNum);
+}
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_warpBufferOffsetStore(uint32_t bufferNum, uint32_t value) {
+   *warpBufferOffsetPtr(bufferNum) = value;
+}
+// The calling lane's slot in its warp's buffer `bufferNum`. The active lanes reserve their slots with
+// one atomic on the warp's fill level; their indices, count and leader come from a single active
+// mask, so lane-waves that reach the sink concurrently get disjoint slots.
+__device__ LINGODB_DEVICE_RT_KEEP uint32_t _mlir_ciface_warpBufferReserveSlot(uint32_t bufferNum) {
+   const unsigned long long mask = __activemask(); // 64-bit lane mask on CDNA
+   const unsigned int laneIndex = threadIdx.x % warpSize;
+   const unsigned int leader = __ffsll(mask) - 1;
+   uint32_t base = 0;
+   if (laneIndex == leader) {
+      base = atomicAdd_block(warpBufferOffsetPtr(bufferNum), __popcll(mask));
+   }
+   base = __shfl_sync(mask, base, leader);
+   return base + __popcll(mask & ((1ULL << laneIndex) - 1));
+}
+
+// Whether the warp processes its buffer: when it holds a warp's worth of tuples, or for the rest
+// after the batch (rowIndex past batchLengthRounded).
+__device__ LINGODB_DEVICE_RT_KEEP bool _mlir_ciface_shouldProcessWarpBuffer(uint32_t bufferOffset, uint32_t batchLengthRounded, uint32_t rowIndex) {
+   const unsigned int laneIndex = threadIdx.x % warpSize;
+   return bufferOffset >= warpSize || (rowIndex >= batchLengthRounded && laneIndex < bufferOffset);
+}
+
+// The bytes of one buffering's buffers of all warps of the block.
+__device__ LINGODB_DEVICE_RT_KEEP uint32_t _mlir_ciface_getWarpBufferSize(uint32_t itemSize) {
+   return blockDim.x / warpSize * itemSize * 2 * warpSize;
+}
+
+// Only single-match probes are buffered, so one row takes at most one slot per lane and a buffer
+// never overflows unless that property was stamped wrongly: fail loud instead of overwriting the
+// next warp's tuples.
+__device__ LINGODB_DEVICE_RT_KEEP void _mlir_ciface_warpBufferBoundsCheck(int32_t insertIdx) {
+   if (insertIdx >= 2 * static_cast<int32_t>(warpSize)) __trap();
 }
 
 }

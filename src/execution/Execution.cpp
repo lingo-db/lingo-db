@@ -68,6 +68,12 @@ class DefaultQueryOptimizer : public QueryOptimizer {
    }
 };
 class RelAlgLoweringStep : public LoweringStep {
+   relalg::PlannerOptions plannerOptions;
+
+   public:
+   explicit RelAlgLoweringStep(const relalg::PlannerOptions& plannerOptions) : plannerOptions(plannerOptions) {}
+
+   private:
    std::string getShortName() const override {
       return "subop";
    }
@@ -78,7 +84,7 @@ class RelAlgLoweringStep : public LoweringStep {
       mlir::PassManager lowerRelAlgPm(moduleOp->getContext());
       lowerRelAlgPm.enableVerifier(verify);
       addLingoDBInstrumentation(lowerRelAlgPm, getSerializationState());
-      relalg::createLowerRelAlgToSubOpPipeline(lowerRelAlgPm);
+      relalg::createLowerRelAlgToSubOpPipeline(lowerRelAlgPm, plannerOptions);
       if (mlir::failed(lowerRelAlgPm.run(moduleOp))) {
          error.emit() << "Lowering of RelAlg to Sub-Operators failed";
          return;
@@ -141,8 +147,12 @@ class SubOpLoweringStep : public LoweringStep {
          optSubOpPm.addPass(subop::createReuseLocalPass());
       optSubOpPm.addPass(subop::createSpecializeSubOpPass(enabledPasses.contains("Specialize"), withGPU));
       optSubOpPm.addPass(subop::createNormalizeSubOpPass());
-      if (enabledPasses.contains("PullGatherUp"))
+      if (enabledPasses.contains("PullGatherUp")) {
          optSubOpPm.addPass(subop::createPullGatherUpPass());
+         if (withGPU) {
+            optSubOpPm.addPass(subop::createInsertGPUWarpBuffersPass());
+         }
+      }
       optSubOpPm.addPass(subop::createOrganizeExecutionStepsPass());
       optSubOpPm.addPass(subop::createInlineNestedMapPass());
       if (!moduleOp->hasAttr("subop.sequential")) {
@@ -473,9 +483,10 @@ std::unique_ptr<QueryExecutionConfig> createQueryExecutionConfig(execution::Exec
       plannerOptions.baseTableRestrictions = false; // the GPU table scan applies none
       plannerOptions.indexJoins = false; // the persistent hash indices stay on the host
       plannerOptions.markSingleMatchJoins = true;
+      plannerOptions.markSelectiveProbes = true;
    }
    config->queryOptimizer = std::make_unique<DefaultQueryOptimizer>(plannerOptions);
-   config->loweringSteps.emplace_back(std::make_unique<RelAlgLoweringStep>());
+   config->loweringSteps.emplace_back(std::make_unique<RelAlgLoweringStep>(plannerOptions));
    // A GPU build places steps on the GPU only in GPU mode; the other modes lower for the CPU.
    config->loweringSteps.emplace_back(std::make_unique<SubOpLoweringStep>(GPU_ENABLED && runMode == ExecutionMode::GPU));
    config->loweringSteps.emplace_back(std::make_unique<DefaultImperativeLowering>());

@@ -167,6 +167,29 @@ class FilterLowering : public SubOpTupleStreamConsumerConversionPattern<subop::F
    }
 };
 
+// Bloom-only emptiness check (no prior lookup): hash the probe keys, test the state's 2 bloom bits, and
+// drop the tuple on a bloom-negative (key definitely absent): the OA lookup's prefilter
+// (buildOABloomTest) on its own. A disabled bloom passes every tuple.
+class FilterEmptyListLowering : public SubOpTupleStreamConsumerConversionPattern<subop::FilterEmptyListOp> {
+   public:
+   using SubOpTupleStreamConsumerConversionPattern<subop::FilterEmptyListOp>::SubOpTupleStreamConsumerConversionPattern;
+   LogicalResult match(subop::FilterEmptyListOp op) const override {
+      return mlir::isa<subop::OAMultiMapType>(op.getState().getType()) ? success() : failure();
+   }
+   void rewrite(subop::FilterEmptyListOp op, OpAdaptor adaptor, SubOpRewriter& rewriter, ColumnMapping& mapping) const override {
+      auto loc = op->getLoc();
+      auto keyValues = mapping.resolve(op, op.getKeys());
+      mlir::Value view = castToOAMultiMapView(rewriter, loc, adaptor.getState());
+      mlir::Value hashIdx = hashKeys(keyValues, rewriter, loc);
+      mlir::Value bloomPass = buildOABloomTest(rewriter, loc, view, hashIdx);
+      auto ifOp = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{}, bloomPass);
+      ifOp.ensureTerminator(ifOp.getThenRegion(), rewriter, loc);
+      rewriter.atStartOf(ifOp.thenBlock(), [&](SubOpRewriter& rewriter) {
+         rewriter.replaceTupleStream(op, mapping);
+      });
+   }
+};
+
 class RenameLowering : public SubOpTupleStreamConsumerConversionPattern<subop::RenamingOp> {
    public:
    using SubOpTupleStreamConsumerConversionPattern<subop::RenamingOp>::SubOpTupleStreamConsumerConversionPattern;
@@ -452,6 +475,7 @@ class SetTrackedCountLowering : public SubOpConversionPattern<subop::SetTrackedC
 void populateTupleStreamPatternsCPU(PatternRegistrar& patterns) {
    patterns.add<MapLowering>();
    patterns.add<FilterLowering>();
+   patterns.add<FilterEmptyListLowering>();
    patterns.add<RenameLowering>();
    patterns.add<DefaultGatherOpLowering>();
    patterns.add<ScatterOpLowering>();
@@ -467,6 +491,7 @@ void populateTupleStreamPatternsCPU(PatternRegistrar& patterns) {
 void populateTupleStreamPatternsGPU(PatternRegistrar& patterns) {
    patterns.add<MapLowering>();
    patterns.add<FilterLowering>();
+   patterns.add<FilterEmptyListLowering>();
    patterns.add<RenameLowering>();
    patterns.add<DefaultGatherOpLowering>();
    patterns.add<ScatterOpLowering>();

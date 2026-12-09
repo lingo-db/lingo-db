@@ -9,6 +9,15 @@ struct InFlightTupleStream {
    subop::InFlightOp inFlightOp;
    ColumnMapping columnMapping;
 };
+struct BufferingInfo {
+   subop::BufferingOp buffering;
+   mlir::Type itemType;
+   mlir::Value bufferNum; // i32 index of the buffering: its per-warp fill level is warpBufferOffsetLoad/Store(bufferNum)
+   mlir::Value offsetRegPtr;
+   mlir::Value hasMaterializedPtr;
+   mlir::Value bufferPtr;
+   mlir::Value limit;
+};
 
 class SubOpRewriter {
    PatternList& patternList;
@@ -40,6 +49,15 @@ class SubOpRewriter {
       executionStepContexts.push({executionStep, outerMapping});
       barePtrType = util::RefType::get(getContext(), builder.getI8Type());
    }
+
+   // Scan kernel -> warp buffering: ScanRefsTableLoweringGPU (writer, Patterns/Table.cpp) records
+   // the per-warp buffers and the kernel's scan position; BufferingLowering (Patterns/Buffering.cpp)
+   // stages tuples into them and the scan drains them.
+   struct ScanKernelChannel {
+      llvm::SmallVector<BufferingInfo> bufferingInfos;
+      mlir::Block* baseBlock = nullptr; // body of the scan's per-row loop
+      mlir::Value rowIdx; // current row index within the scanned batch
+   } scanKernel;
 
    // Sorted-view scan -> result materialization: ScanRefsSortedViewLoweringGPU (writer,
    // Patterns/SortedView.cpp) -> MaterializeTableLowering (reader, Patterns/ResultTable.cpp).

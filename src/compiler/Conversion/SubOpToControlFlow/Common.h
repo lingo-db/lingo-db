@@ -169,6 +169,9 @@ class ColumnMapping {
    void define(tuples::ColumnDefAttr columnDefAttr, mlir::Value v) {
       mapping.insert(std::make_pair(&columnDefAttr.getColumn(), v));
    }
+   void define(tuples::ColumnRefAttr columnDefAttr, mlir::Value v) {
+      mapping[&columnDefAttr.getColumn()] = v;
+   }
    void define(mlir::ArrayAttr columns, mlir::ValueRange values) {
       for (auto i = 0ul; i < columns.size(); i++) {
          define(mlir::cast<tuples::ColumnDefAttr>(columns[i]), values[i]);

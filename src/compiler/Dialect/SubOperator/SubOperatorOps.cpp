@@ -1401,6 +1401,11 @@ mlir::Operation* subop::FilterOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRM
    mapResults(mapping, this->getOperation(), newOp.getOperation());
    return newOp;
 }
+mlir::Operation* subop::FilterEmptyListOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, subop::ColumnMapping& columnMapping) {
+   auto newOp = builder.create<FilterEmptyListOp>(this->getLoc(), mapping.lookupOrDefault(getStream()), mapping.lookupOrDefault(getState()), columnMapping.remap(getKeys()));
+   mapResults(mapping, this->getOperation(), newOp.getOperation());
+   return newOp;
+}
 mlir::LogicalResult subop::MaterializeOp::foldColumns(subop::ColumnMapping& columnInfo) {
    setMappingAttr(columnInfo.remap(getMapping()));
    return mlir::success();
@@ -1661,6 +1666,11 @@ mlir::Operation* subop::RenamingOp::cloneSubOp(mlir::OpBuilder& builder, mlir::I
    auto newOp = builder.create<RenamingOp>(this->getLoc(), mapping.lookupOrDefault(getStream()), columnMapping.clone(getColumns()));
    mapResults(mapping, this->getOperation(), newOp.getOperation());
 
+   return newOp;
+}
+mlir::Operation* subop::BufferingOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, subop::ColumnMapping& columnMapping) {
+   auto newOp = builder.create<RenamingOp>(this->getLoc(), mapping.lookupOrDefault(getStream()), columnMapping.remap(getColumns()));
+   mapResults(mapping, this->getOperation(), newOp.getOperation());
    return newOp;
 }
 mlir::Operation* subop::EntriesBetweenOp::cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, subop::ColumnMapping& columnMapping) {

@@ -194,10 +194,54 @@ class ScanRefsTableLoweringGPU : public SubOpConversionPattern<subop::ScanRefsOp
       }
 
       mlir::func::FuncOp getRoundedBatchLengthFunc;
+      mlir::func::FuncOp getWarpBufferPtrFunc;
 
+      mlir::func::FuncOp getWarpBufferSizeFunc;
+      mlir::func::FuncOp getSMemPtr;
+
+      auto i32 = rewriter.getI32Type();
       {
+         getSMemPtr = deviceFns(rewriter).getSmemPtr();
          getRoundedBatchLengthFunc = deviceFns(rewriter).getRoundedBatchLength();
+         getWarpBufferPtrFunc = deviceFns(rewriter).getWarpBufferPtr();
+         getWarpBufferSizeFunc = deviceFns(rewriter).getWarpBufferSize();
       }
+      llvm::SmallVector<BufferingInfo> collectedBufferings;
+
+      // The per-warp buffers of the step's bufferings are carved from the block's slice at the kernel entry.
+      rewriter.atStartOf(gpuKernelBody, [&](SubOpRewriter& rewriter) {
+         mlir::Value dynamicSharedMemoryBase = rewriter.create<mlir::func::CallOp>(loc, getSMemPtr, mlir::ValueRange{}).getResult(0);
+
+         scanOp->getParentOfType<subop::ExecutionStepOp>().walk([&](subop::BufferingOp buffering) {
+            llvm::SmallVector<mlir::Type> types;
+            for (auto c : buffering.getColumns()) {
+               auto t = mlir::cast<tuples::ColumnRefAttr>(c).getColumn().type;
+
+               auto converted = typeConverter->convertType(t);
+               if (converted.getDialect().getNamespace() == "subop") {
+                  assert(false);
+               }
+               if (mlir::isa<subop::TableEntryRefType>(t)) {
+                  converted = rewriter.getI32Type();
+               }
+               types.push_back(converted);
+            }
+            auto tplType = mlir::TupleType::get(ctxt, types);
+            mlir::Value size = rewriter.create<util::SizeOfOp>(loc, mlir::IndexType::get(ctxt), tplType);
+            mlir::Value i32Size = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), size);
+
+            mlir::Value warpBufferSize = rewriter.create<mlir::func::CallOp>(loc, getWarpBufferSizeFunc, mlir::ValueRange{i32Size}).getResult(0);
+            mlir::Value idxWarpBufferSize = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), warpBufferSize);
+            mlir::Value bufferNum = rewriter.create<arith::ConstantIntOp>(loc, collectedBufferings.size(), 32);
+            mlir::Value offsetPtr = rewriter.create<util::AllocaOp>(loc, util::RefType::get(i32), mlir::Value());
+            mlir::Value hasMaterializedPtr = rewriter.create<util::AllocaOp>(loc, util::RefType::get(rewriter.getI1Type()), mlir::Value());
+            mlir::Value bufferPtr = rewriter.create<mlir::func::CallOp>(loc, getWarpBufferPtrFunc, mlir::ValueRange{dynamicSharedMemoryBase, i32Size}).getResult(0);
+            bufferPtr = rewriter.create<util::GenericMemrefCastOp>(loc, util::RefType::get(tplType), bufferPtr);
+            dynamicSharedMemoryBase = rewriter.create<util::ArrayElementPtrOp>(loc, dynamicSharedMemoryBase.getType(), dynamicSharedMemoryBase, idxWarpBufferSize);
+
+            collectedBufferings.push_back({buffering, tplType, bufferNum, offsetPtr, hasMaterializedPtr, bufferPtr, mlir::Value{}}); // limit: set per batch below
+         });
+      });
 
       mlir::Value memberMappingValue = rewriter.create<util::CreateConstVarLen>(loc, util::VarLen32Type::get(ctxt), memberMapping);
       mlir::Value dataSourceIterator = rt::DataSourceIteration::init(rewriter, loc)({adaptor.getState(), memberMappingValue})[0];
@@ -236,10 +280,30 @@ class ScanRefsTableLoweringGPU : public SubOpConversionPattern<subop::ScanRefsOp
             mlir::Value ptrToColumns = rewriter.create<util::LoadElementOp>(loc, util::RefType::get(arrow::ArrayType::get(ctxt)), recordBatchPointer, 3);
             auto length = rewriter.create<util::LoadElementOp>(loc, rewriter.getI32Type(), recordBatchPointer, 0);
             mlir::Value roundedLength = rewriter.create<mlir::func::CallOp>(loc, getRoundedBatchLengthFunc, mlir::ValueRange{length}).getResult(0);
+            mlir::Value numBuffers = rewriter.create<arith::ConstantIntOp>(loc, collectedBufferings.size(), 32);
+            mlir::Value roundedLengthWithExtraSteps = rewriter.create<arith::AddIOp>(loc, roundedLength, rewriter.create<arith::MulIOp>(loc, step, numBuffers));
             auto globalOffset = rewriter.create<util::LoadElementOp>(loc, rewriter.getI32Type(), recordBatchPointer, 1);
-            auto forOp2 = rewriter.create<mlir::scf::ForOp>(loc, startIdx, roundedLength, step, mlir::ValueRange{});
+            auto c0I32 = rewriter.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
+
+            for (size_t currBuffering = 0; currBuffering < collectedBufferings.size(); currBuffering++) {
+               auto& bufferInfo = collectedBufferings[currBuffering];
+               rewriter.create<util::StoreOp>(loc, c0I32, bufferInfo.offsetRegPtr, mlir::Value{});
+               rewriter.create<mlir::func::CallOp>(loc, deviceFns(rewriter).warpBufferOffsetStore(), mlir::ValueRange{bufferInfo.bufferNum, c0I32});
+               mlir::Value numBuffers = rewriter.create<arith::ConstantIntOp>(loc, currBuffering, 32);
+               bufferInfo.limit = rewriter.create<arith::AddIOp>(loc, roundedLength, rewriter.create<arith::MulIOp>(loc, step, numBuffers));
+            }
+            auto forOp2 = rewriter.create<mlir::scf::ForOp>(loc, startIdx, roundedLengthWithExtraSteps, step, mlir::ValueRange{});
             rewriter.atStartOf(forOp2.getBody(), [&](SubOpRewriter& rewriter) {
+               auto c0I1 = rewriter.create<mlir::arith::ConstantIntOp>(loc, 0, 1);
+               for (size_t currBuffering = 0; currBuffering < collectedBufferings.size(); currBuffering++) {
+                  auto& bufferInfo = collectedBufferings[currBuffering];
+                  rewriter.create<util::StoreOp>(loc, c0I1, bufferInfo.hasMaterializedPtr, mlir::Value{});
+               }
+               // store 0 into hasMaterializedPtr
                mlir::Value normalIteration = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, forOp2.getInductionVar(), length);
+               rewriter.scanKernel.baseBlock = normalIteration.getParentBlock();
+               rewriter.scanKernel.rowIdx = forOp2.getInductionVar();
+               rewriter.scanKernel.bufferingInfos = collectedBufferings;
                rewriter.create<mlir::scf::IfOp>(loc, normalIteration, [&](mlir::OpBuilder& builder1, mlir::Location loc) {
                   mlir::Value withOffset = rewriter.create<mlir::arith::AddIOp>(loc, forOp2.getInductionVar(), globalOffset);
                   withOffset = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), withOffset);
@@ -257,7 +321,9 @@ class ScanRefsTableLoweringGPU : public SubOpConversionPattern<subop::ScanRefsOp
       // (DeviceMemoryManager::getScanLaunchGeometry): an auto-sized grid, clamped to the device caps
       // the kernel-local slot arrays are sized for, and a block that is auto-sized or a limit.
       auto wrapper = rewriter.getGPUStepWrapper();
-      rewriter.finalizeAndLaunchGPUKernel(loc, 0, [&](SubOpRewriter::GPUStepLaunch& launch) {
+      // Dynamic shared memory: one u32 fill level per warp buffering (the runtime's warpBufferOffsetPtr).
+      const int32_t fillLevelBytes = sizeof(uint32_t) * collectedBufferings.size();
+      rewriter.finalizeAndLaunchGPUKernel(loc, fillLevelBytes, [&](SubOpRewriter::GPUStepLaunch& launch) {
          mlir::Value recordBatchesPtr = rewriter.create<mlir::UnrealizedConversionCastOp>(loc, rewriter.getLLVMPtrType(), wrapper.getArgument(0)).getResult(0);
          return std::vector<mlir::Value>{recordBatchesPtr, wrapper.getArgument(1), launch.contextPtr};
       });
@@ -284,6 +350,10 @@ class ScanRefsTableLoweringGPU : public SubOpConversionPattern<subop::ScanRefsOp
       }
       mlir::Value probesConst = rewriter.create<arith::ConstantIntOp>(loc, probes, 1);
       mlir::Value warpBufferBytes = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+      for (auto& bufferInfo : collectedBufferings) {
+         mlir::Value bytes = rewriter.create<arith::MulIOp>(loc, rewriter.create<util::SizeOfOp>(loc, rewriter.getIndexType(), bufferInfo.itemType), rewriter.create<arith::ConstantIndexOp>(loc, 2 * kGpuWarpSize));
+         warpBufferBytes = rewriter.create<arith::AddIOp>(loc, warpBufferBytes, bytes);
+      }
       warpBufferBytes = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), warpBufferBytes);
       // Runtime will use context tuple for the wrapper callback, additionally supplying wrapper with batch, kernel launch params and stream.
       rt::DataSourceIteration::iterateGPU(rewriter, loc)({dataSourceIterator, functionPointer, gpuContextPtr, probesConst, warpBufferBytes});

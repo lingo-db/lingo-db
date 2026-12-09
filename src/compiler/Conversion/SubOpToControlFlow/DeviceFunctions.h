@@ -15,6 +15,20 @@ class DeviceFunctions {
    mlir::func::FuncOp anySyncAll() { return get("anySyncAll", {i1()}, {i1()}); }
    mlir::func::FuncOp StealBatch() { return get("StealBatch", {ptr()}, {i32()}); }
    mlir::func::FuncOp getRoundedBatchLength() { return get("getRoundedBatchLength", {i32()}, {i32()}); }
+
+   // --- warp buffers (subop.buffering) and shared memory of the scan kernel ---
+   mlir::func::FuncOp getSmemPtr() { return get("getSmemPtr", {}, {ptr()}); }
+   // The calling warp's fill level of buffering `bufferNum` (backends keep it in block-shared memory).
+   mlir::func::FuncOp warpBufferOffsetLoad() { return get("warpBufferOffsetLoad", {i32()}, {i32()}); }
+   mlir::func::FuncOp warpBufferOffsetStore() { return get("warpBufferOffsetStore", {i32(), i32()}, {}); }
+   mlir::func::FuncOp getWarpBufferPtr() { return get("getWarpBufferPtr", {ptr(), i32()}, {ptr()}); }
+   mlir::func::FuncOp getWarpBufferSize() { return get("getWarpBufferSize", {i32()}, {i32()}); }
+   mlir::func::FuncOp shuffleDownWarpBuffer() { return get("shuffleDownWarpBuffer", {ptr(), i32(), i32()}, {i32()}); }
+   mlir::func::FuncOp reserveWarpBufferSlot() { return get("reserveWarpBufferSlot", {}, {i64()}); }
+   mlir::func::FuncOp shouldProcessWarpBuffer() { return get("shouldProcessWarpBuffer", {i32(), i32(), i32()}, {i1()}); }
+   mlir::func::FuncOp warpMaterializedCount() { return get("warpMaterializedCount", {i1()}, {i32()}); }
+   mlir::func::FuncOp warpBufferReserveSlot() { return get("warpBufferReserveSlot", {i32()}, {i32()}); }
+   mlir::func::FuncOp warpBufferBoundsCheck() { return get("warpBufferBoundsCheck", {i32()}, {}); }
    mlir::func::FuncOp atomicMaxU64() { return get("atomicMaxU64", {ptr(), i64()}, {}); }
    mlir::func::FuncOp GrowingBufferConstruct() { return get("GrowingBufferConstruct", {ptr(), i32(), i32()}, {}); }
    mlir::func::FuncOp GrowingBufferInsertWarp() { return get("GrowingBufferInsertWarp", {ptr()}, {ptr()}); }

@@ -12,6 +12,7 @@ add_mlir_dialect_library(MLIRSubOperator
         Transforms/ColumnUsageAnalysis.cpp
         Transforms/ColumnCreationAnalysis.cpp
         Transforms/PullGatherUpPass.cpp
+        Transforms/InsertGPUWarpBuffersPass.cpp
         Transforms/NormalizeSubOpPass.cpp
         Transforms/ParallelizePass.cpp
         Transforms/SpecializeParallelPass.cpp

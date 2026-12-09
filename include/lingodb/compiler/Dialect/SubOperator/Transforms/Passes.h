@@ -24,6 +24,7 @@ std::unique_ptr<mlir::Pass> createCommonPiplineEliminationPass();
 //GPU-related passes
 std::unique_ptr<mlir::Pass> createParallelizeGPUPass();
 std::unique_ptr<mlir::Pass> createSplitToDevicesPass();
+std::unique_ptr<mlir::Pass> createInsertGPUWarpBuffersPass();
 
 void registerSubOpTransformations();
 } // end namespace subop
